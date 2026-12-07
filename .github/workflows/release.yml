@@ -1,0 +1,29 @@
+name: 发布 Windows 版本
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 编译并核对版本
+        shell: pwsh
+        run: |
+          ./build.ps1
+          $binary = Get-Item -LiteralPath './圣诞桌面.exe'
+          $version = [Reflection.AssemblyName]::GetAssemblyName($binary.FullName).Version
+          if ("v$($version.ToString(3))" -cne $env:GITHUB_REF_NAME -or $version.Revision -ne 0) {
+            throw "标签与程序版本不一致"
+          }
+          Copy-Item -LiteralPath $binary.FullName -Destination 'ChristmasDesktop.exe'
+      - name: 发布更新包
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME ChristmasDesktop.exe LICENSE NOTICE --verify-tag --generate-notes --latest
