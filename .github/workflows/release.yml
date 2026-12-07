@@ -1,6 +1,7 @@
 name: 发布 Windows 版本
 
 on:
+  workflow_dispatch:
   push:
     tags: ['v*']
 
@@ -18,11 +19,12 @@ jobs:
           ./build.ps1
           $binary = Get-Item -LiteralPath './圣诞桌面.exe'
           $version = [Reflection.AssemblyName]::GetAssemblyName($binary.FullName).Version
-          if ("v$($version.ToString(3))" -cne $env:GITHUB_REF_NAME -or $version.Revision -ne 0) {
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ("v$($version.ToString(3))" -cne $env:GITHUB_REF_NAME -or $version.Revision -ne 0)) {
             throw "标签与程序版本不一致"
           }
           Copy-Item -LiteralPath $binary.FullName -Destination 'ChristmasDesktop.exe'
       - name: 发布更新包
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
