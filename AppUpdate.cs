@@ -10,7 +10,7 @@ using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
 [assembly: AssemblyProduct("圣诞桌面")]
 
 internal sealed class AppUpdate
