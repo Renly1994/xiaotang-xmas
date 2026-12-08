@@ -7,9 +7,12 @@ using Microsoft.Win32;
 /// <summary>用户设置：保存在 %APPDATA%\ChristmasDesktop\settings.ini，简单 key=value。</summary>
 internal sealed class Settings
 {
+    private static readonly int[] GroundSnowDepths = { 13, 26, 52, 104 };
+
     internal int Intensity = 1;      // 0 小雪 1 中雪 2 大雪 3 暴风雪
     internal int WindLevel = 1;      // 0 无风 1 微风 2 阵风
     internal bool Accumulate = true; // 积雪
+    internal int SnowDepthLevel = 1; // 0 薄 1 标准 2 厚 3 特厚
     internal bool Lights = true;     // 圣诞灯串
     internal bool Snowman = true;    // 雪人
     internal bool Tree = true;
@@ -28,6 +31,7 @@ internal sealed class Settings
     internal float SpawnFactor { get { return new[] { .4f, 1f, 1.9f, 3.1f }[Intensity]; } }
     // 风力 -> 风强度（暴风雪额外加风）
     internal float WindFactor { get { return new[] { 0f, .55f, 1f }[WindLevel] + (Intensity == 3 ? .7f : 0f); } }
+    internal int GroundSnowDepth { get { return GroundSnowDepths[SnowDepthLevel]; } }
 
     private static string FilePath
     {
@@ -56,6 +60,7 @@ internal sealed class Settings
                     case "Intensity": if (int.TryParse(value, out n)) s.Intensity = Math.Max(0, Math.Min(3, n)); break;
                     case "WindLevel": if (int.TryParse(value, out n)) s.WindLevel = Math.Max(0, Math.Min(2, n)); break;
                     case "Accumulate": s.Accumulate = on; break;
+                    case "SnowDepthLevel": if (int.TryParse(value, out n)) s.SnowDepthLevel = Math.Max(0, Math.Min(GroundSnowDepths.Length - 1, n)); break;
                     case "Lights": s.Lights = on; break;
                     case "Snowman": s.Snowman = on; break;
                     case "Tree": s.Tree = on; break;
@@ -95,7 +100,7 @@ internal sealed class Settings
             File.WriteAllLines(pending, new[]
             {
                 "Intensity=" + Intensity, "WindLevel=" + WindLevel,
-                "Accumulate=" + B(Accumulate), "Lights=" + B(Lights), "Snowman=" + B(Snowman),
+                "Accumulate=" + B(Accumulate), "SnowDepthLevel=" + SnowDepthLevel, "Lights=" + B(Lights), "Snowman=" + B(Snowman),
                 "HideFullscreen=" + B(HideFullscreen), "HighFps=" + B(HighFps), "Tree=" + B(Tree),
                 "TreePosition=" + Number(TreePosition), "SnowmanPosition=" + Number(SnowmanPosition),
                 "StackPosition=" + Number(StackPosition), "StackBase=" + Number(StackBase),

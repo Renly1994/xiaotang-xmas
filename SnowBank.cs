@@ -16,7 +16,8 @@ internal sealed class SnowBank
 {
     private const float Repose = .9f;         // tan(休止角)，约 42°
     private readonly bool hasEnds;
-    private readonly float phase, maxDepth, initialFill;
+    private readonly float phase, initialFill;
+    private float maxDepth;
     private float[] depths, limits, openLimits;
     private float shelterCenter, shelterRadius = -1;
     internal float Step { get; private set; }
@@ -72,6 +73,19 @@ internal sealed class SnowBank
         }
         else openLimits = null;
         SpillLeft = SpillRight = 0;
+    }
+
+    internal void SetGroundMaxDepth(float maxDepthDip)
+    {
+        if (maxDepthDip == maxDepth) return;
+        float ratio = maxDepthDip / maxDepth;
+        maxDepth = maxDepthDip;
+        for (int i = 0; i < depths.Length; i++)
+        {
+            limits[i] *= ratio;
+            if (openLimits != null) openLimits[i] *= ratio;
+            depths[i] = Math.Min(depths[i], limits[i] * 1.15f);
+        }
     }
 
     internal void SetShelter(float center, float radius)

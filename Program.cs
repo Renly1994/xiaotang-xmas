@@ -39,6 +39,7 @@ internal sealed class SnowApplication : ApplicationContext
 {
     private static readonly string[] IntensityNames = { "小雪", "中雪", "大雪", "暴风雪" };
     private static readonly string[] WindNames = { "无风", "微风", "阵风" };
+    private static readonly string[] SnowDepthNames = { "薄", "标准", "厚", "特厚" };
 
     private readonly long started = Stopwatch.GetTimestamp();
     private readonly Settings settings = Settings.Load();
@@ -149,6 +150,11 @@ internal sealed class SnowApplication : ApplicationContext
         };
         menu.Items.Add(new ToolStripSeparator());
         var preferences = new ToolStripMenuItem("设置", menuIcons[MenuSymbol.Settings]);
+        preferences.DropDownItems.Add(Choice("积雪厚度", SnowDepthNames, () => settings.SnowDepthLevel, v =>
+        {
+            settings.SnowDepthLevel = v;
+            foreach (var layer in layers) layer.Floor.SetGroundMaxDepth(settings.GroundSnowDepth);
+        }));
         preferences.DropDownItems.Add(Check("全屏时自动隐藏", () => settings.HideFullscreen, v => settings.HideFullscreen = v));
         var highFps = Check("高帧率", () => settings.HighFps, v =>
         {
@@ -410,7 +416,7 @@ internal sealed class SnowApplication : ApplicationContext
         foreach (Screen screen in screens)
         {
             if (layers.Any(existing => existing.Matches(screen))) continue;
-            var layer = new ScreenLayer(screen);
+            var layer = new ScreenLayer(screen, settings.GroundSnowDepth);
             layers.Add(layer);
             snow.Seed(layer);
         }

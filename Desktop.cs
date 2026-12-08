@@ -305,7 +305,7 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
     private double fullscreenUntil;
     private double lastWindowDraw;
 
-    internal ScreenLayer(Screen screen)
+    internal ScreenLayer(Screen screen, float groundSnowDepth)
     {
         Bounds = screen.Bounds;
         WorkArea = screen.WorkingArea;
@@ -320,7 +320,7 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         });
         Scale = Math.Max(1, Native.GetDpiForWindow(Handle)) / 96f;
         if (Scale < .5f) Scale = 1f;
-        Floor = new SnowBank(WorkArea.Width, Scale, false, 26, 0);
+        Floor = new SnowBank(WorkArea.Width, Scale, false, groundSnowDepth, 0);
         try
         {
             surface = new LayerPixels(Bounds);
@@ -352,14 +352,22 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
 
     internal void Draw(Snowfall snow, DesktopWindows windows, bool highFps, bool fastWindowLayer, double now)
     {
-        bool refreshedWeatherDuringFall = desktopSnow != null && desktopSnow.Draw(snow, this, highFps);
-        if (windows.Roofs.Count == 0 && windows.CollapsingRoofs.Count == 0 && !snow.HasWindowParticles())
+        bool refreshedWeatherDuringFall = false;
+        if (desktopSnow != null && !desktopSnow.TryDraw(snow, this, highFps, out refreshedWeatherDuringFall))
+        {
+            desktopSnow.Dispose();
+            desktopSnow = null;
+        }
+        // 桌面层挂载失败时，在覆盖层绘制飘雪，并沿窗口边界裁剪。
+        bool includeDesktop = desktopSnow == null;
+        if (!includeDesktop && windows.Roofs.Count == 0 && windows.CollapsingRoofs.Count == 0 && !snow.HasWindowParticles())
         {
             HideWindowLayer();
             return;
         }
         // 静止窗沿错开整屏天气的重绘，给下一个掉雪帧留出时间。
-        if (visible && !fastWindowLayer && now - lastWindowDraw < (refreshedWeatherDuringFall ? .041 : .028)) return;
+        if (visible && !fastWindowLayer && !(includeDesktop && highFps)
+            && now - lastWindowDraw < (refreshedWeatherDuringFall ? .041 : .028)) return;
         lastWindowDraw = now;
         IntPtr menu = IntPtr.Zero;
         foreach (var popup in windows.FloatingMenus)
@@ -367,7 +375,7 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         if (windows.SwitchSurface.Bounds.IntersectsWith(Bounds)) menu = windows.SwitchSurface.Handle;
         if (visible) PlaceBelowMenu(menu);
         surface.Canvas.Clear(Color.Transparent);
-        snow.Draw(surface.Canvas, this, windows.Roofs, windows.Occluders, windows.MenuMasks, windows.CollapsingRoofs, false);
+        snow.Draw(surface.Canvas, this, windows.Roofs, windows.Occluders, windows.MenuMasks, windows.CollapsingRoofs, includeDesktop);
         surface.Canvas.Flush(FlushIntention.Sync);
         var at = new Native.Point(Bounds.X, Bounds.Y);
         var origin = new Native.Point(0, 0);

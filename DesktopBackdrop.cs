@@ -31,10 +31,14 @@ internal struct DesktopAttachment
         Native.EnumWindows((hwnd, unused) =>
         {
             if (Native.FindWindowEx(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null) == IntPtr.Zero) return true;
-            IntPtr worker = Native.FindWindowEx(IntPtr.Zero, hwnd, "WorkerW", null);
-            if (worker == IntPtr.Zero || !Native.IsWindowVisible(worker)) return true;
-            wallpaper = worker;
-            return false;
+            for (IntPtr worker = Native.FindWindowEx(IntPtr.Zero, hwnd, "WorkerW", null);
+                worker != IntPtr.Zero; worker = Native.FindWindowEx(IntPtr.Zero, worker, "WorkerW", null))
+            {
+                if (!Native.IsWindowVisible(worker)) continue;
+                wallpaper = worker;
+                return false;
+            }
+            return true;
         }, IntPtr.Zero);
         return new DesktopAttachment { Parent = wallpaper };
     }
@@ -127,9 +131,10 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
             && desktop.IconWindow == other.IconWindow;
     }
 
-    internal bool Draw(Snowfall snow, ScreenLayer layer, bool highFps)
+    internal bool TryDraw(Snowfall snow, ScreenLayer layer, bool highFps, out bool refreshedWeatherDuringFall)
     {
-        if (Handle == IntPtr.Zero) return false;
+        refreshedWeatherDuringFall = false;
+        if (Handle == IntPtr.Zero || !Native.IsWindowVisible(visible ? Handle : desktop.Parent)) return false;
         double now = drawClock.Elapsed.TotalSeconds;
         Rectangle fragments = snow.DesktopFragmentBounds(layer);
         bool refreshWeather = highFps || !visible || now >= nextWeatherFrame;
@@ -153,10 +158,15 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
             snow.DrawDesktopEffects(weather.Canvas, layer, weather);
             ApplyColorKey(new Rectangle(0, 0, bounds.Width, bounds.Height), weather.Pixels);
             if (!fragments.IsEmpty) DrawMotion(snow, layer, fragments, true);
-            if (!visible) visible = Native.SetWindowPos(Handle, desktop.IconWindow, 0, 0, 0, 0, 0x253);
+            if (!visible)
+            {
+                visible = Native.SetWindowPos(Handle, desktop.IconWindow, 0, 0, 0, 0, 0x253) && Native.IsWindowVisible(Handle);
+                if (!visible) return false;
+            }
             Present(bounds);
         }
-        return refreshWeather && !motion.IsEmpty;
+        refreshedWeatherDuringFall = refreshWeather && !motion.IsEmpty;
+        return true;
     }
 
     private void DrawMotion(Snowfall snow, ScreenLayer layer, Rectangle motion, bool hasFragments)

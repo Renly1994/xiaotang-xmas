@@ -17,7 +17,7 @@ internal static class Preview
         string output = args.Length > 2 ? args[2] : "preview.png";
         var settings = Settings.Load();
         var snow = new Snowfall(settings);
-        using (var layer = new ScreenLayer(Screen.PrimaryScreen))
+        using (var layer = new ScreenLayer(Screen.PrimaryScreen, settings.GroundSnowDepth))
         {
             Rectangle b = layer.Bounds;
             float s = layer.Scale;
