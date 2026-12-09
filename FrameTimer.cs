@@ -101,14 +101,17 @@ internal sealed class FrameTimer : NativeWindow, IDisposable
     private void WaitForFrames()
     {
         var handles = new WaitHandle[] { shutdown, deadline };
-        while (WaitHandle.WaitAny(handles) == 1)
+        int retryAfter = Timeout.Infinite;
+        while (WaitHandle.WaitAny(handles, retryAfter) != 0)
             lock (timingLock)
             {
+                retryAfter = Timeout.Infinite;
                 if (dueAt == 0) continue;
                 long remaining = dueAt - Stopwatch.GetTimestamp();
                 if (remaining > 0 && Arm(remaining)) continue;
-                dueAt = 0;
-                Native.PostMessage(Handle, FrameMessage, new IntPtr(generation), IntPtr.Zero);
+                if (Native.PostMessage(Handle, FrameMessage, new IntPtr(generation), IntPtr.Zero)) dueAt = 0;
+                // 消息队列暂时接不下时，保留这一帧并稍后重试。
+                else retryAfter = 16;
             }
     }
 

@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 internal struct DesktopAttachment
 {
-    internal IntPtr Parent, IconWindow;
+    internal IntPtr Parent, IconWindow, WallpaperWindow;
 
     internal static DesktopAttachment Find()
     {
@@ -18,9 +18,15 @@ internal struct DesktopAttachment
         bool raised = (Native.GetWindowLongPtr(desktop, -20).ToInt64() & 0x200000) != 0;
         if (raised && icons != IntPtr.Zero)
         {
-            if (Native.FindWindowEx(desktop, IntPtr.Zero, "WorkerW", null) == IntPtr.Zero)
+            IntPtr worker = Native.FindWindowEx(desktop, IntPtr.Zero, "WorkerW", null);
+            if (worker == IntPtr.Zero)
+            {
+                // 壁纸窗口就绪前使用备用画层，避免晚创建的壁纸盖住飘雪。
                 Native.PostMessage(desktop, 0x052c, new IntPtr(13), new IntPtr(1));
-            return new DesktopAttachment { Parent = desktop, IconWindow = icons };
+                return default(DesktopAttachment);
+            }
+            if (Native.FindWindowEx(desktop, icons, "WorkerW", null) != worker) return default(DesktopAttachment);
+            return new DesktopAttachment { Parent = desktop, IconWindow = icons, WallpaperWindow = worker };
         }
 
         IntPtr wallpaper = IntPtr.Zero;
@@ -139,8 +145,10 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
 
     internal bool Matches(DesktopAttachment other)
     {
-        return Handle != IntPtr.Zero && Native.IsWindow(Handle) && desktop.Parent == other.Parent
-            && desktop.IconWindow == other.IconWindow;
+        if (Handle == IntPtr.Zero || !Native.IsWindow(Handle) || desktop.Parent != other.Parent
+            || desktop.IconWindow != other.IconWindow || desktop.WallpaperWindow != other.WallpaperWindow) return false;
+        return !visible || other.WallpaperWindow == IntPtr.Zero
+            || Native.FindWindowEx(other.Parent, Handle, "WorkerW", null) == other.WallpaperWindow;
     }
 
     internal bool TryDraw(Snowfall snow, ScreenLayer layer, bool interacting)
