@@ -16,12 +16,13 @@ internal sealed class Settings
     internal bool Lights = true;     // 圣诞灯串
     internal bool Snowman = true;    // 雪人
     internal bool Tree = true;
+    internal bool PlowBreaksSnowmen;
     internal float TreePosition = 1f, SnowmanPosition = .86f;
     internal float StackPosition = .55f, StackBase, StackMiddle;
     internal float BallProgress, BallPosition = .55f;
     internal readonly List<float> BuiltSnowmen = new List<float>();
     internal bool HideFullscreen = true;
-    internal bool HighFps = false;
+    internal bool HighFps = true;
     internal bool AutoUpdate = true;
 
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -64,6 +65,7 @@ internal sealed class Settings
                     case "Lights": s.Lights = on; break;
                     case "Snowman": s.Snowman = on; break;
                     case "Tree": s.Tree = on; break;
+                    case "PlowBreaksSnowmen": s.PlowBreaksSnowmen = on; break;
                     case "TreePosition": s.TreePosition = ReadNumber(value, s.TreePosition, 1); break;
                     case "SnowmanPosition": s.SnowmanPosition = ReadNumber(value, s.SnowmanPosition, 1); break;
                     case "StackPosition": s.StackPosition = ReadNumber(value, s.StackPosition, 1); break;
@@ -102,6 +104,7 @@ internal sealed class Settings
                 "Intensity=" + Intensity, "WindLevel=" + WindLevel,
                 "Accumulate=" + B(Accumulate), "SnowDepthLevel=" + SnowDepthLevel, "Lights=" + B(Lights), "Snowman=" + B(Snowman),
                 "HideFullscreen=" + B(HideFullscreen), "HighFps=" + B(HighFps), "Tree=" + B(Tree),
+                "PlowBreaksSnowmen=" + B(PlowBreaksSnowmen),
                 "TreePosition=" + Number(TreePosition), "SnowmanPosition=" + Number(SnowmanPosition),
                 "StackPosition=" + Number(StackPosition), "StackBase=" + Number(StackBase),
                 "StackMiddle=" + Number(StackMiddle), "BuiltSnowmen=" + string.Join(",", BuiltSnowmen.ConvertAll(Number)),

@@ -32,10 +32,13 @@ internal sealed partial class Decorations
     };
     private readonly float[] branchSnow = new float[8]; // 面积均用 DIP² 保存
     private readonly float[] branchSpring = new float[8], branchSpeed = new float[8];
+    private readonly float[] paintedDepth = new float[8];
     private Bitmap treeImage, foliageImage, builtImage;
+    private Bitmap scaledFir, scaledOrnaments;
     private Region treeFootMask;
     private float imageScale;
     private bool treeDirty = true, foliageDirty = true, treeLights, treeSeeded;
+    private float foliageDelay, paintedLeftBend, paintedRightBend;
     private float hatSnow, hatTime, shakeTime;
     private bool placing, placingTreeOnly, rolling, thinTrail;
     private int selectedBuilt = -1;
@@ -46,11 +49,16 @@ internal sealed partial class Decorations
     private float HatDepth { get { return Math.Min(6, hatSnow / 12); } }
     private float HatTilt { get { return hatTime <= 0 ? 0 : (float)Math.Sin((.65f - hatTime) * 13) * 23 * hatTime / .65f; } }
     private const float StarterRadius = 7;
+    private const float BaseRadius = 15, BodyRadius = 11, HeadRadius = 8;
+    private const float BuiltSnowArea = BaseRadius * BaseRadius + BodyRadius * BodyRadius + HeadRadius * HeadRadius;
+    private const float BaseOffset = .87f, BodySpacing = .77f, HeadSpacing = .78f;
+    private const float BuiltHeight = BaseRadius * BaseOffset + (BaseRadius + BodyRadius) * BodySpacing
+        + (BodyRadius + HeadRadius) * HeadSpacing + HeadRadius;
     private float BallProgress { get { return rolling ? rollProgress : settings.BallProgress; } }
     private float BallRadius { get { return (float)Math.Sqrt(StarterRadius * StarterRadius
         + (TargetRadius * TargetRadius - StarterRadius * StarterRadius) * BallProgress); } }
     private int BallStage { get { return settings.StackBase <= 0 ? 0 : settings.StackMiddle <= 0 ? 1 : 2; } }
-    private float TargetRadius { get { return BallStage == 0 ? 15 : BallStage == 1 ? 11 : 8; } }
+    private float TargetRadius { get { return BallStage == 0 ? BaseRadius : BallStage == 1 ? BodyRadius : HeadRadius; } }
     private float SnowThickness { get { return BallStage == 0 ? 2.8f : BallStage == 1 ? 1.6f : .8f; } }
     private bool BallReady { get { return BallProgress >= .999999f; } }
 
@@ -315,7 +323,6 @@ internal sealed partial class Decorations
             return;
         }
         if (part < 0 || part >= branchSnow.Length) return;
-        treeDirty = foliageDirty = true;
         branchSnow[part] += mass / (s * s);
         float capacity = (6 + part % 3) * SnowMassPerDip(part);
         if (branchSnow[part] > capacity)
@@ -325,6 +332,9 @@ internal sealed partial class Decorations
             ShedBranch(layer, part, branchSnow[part] - .9f * capacity, true, snow);
         }
         else if (heavy) branchSpeed[part] = Math.Min(18, branchSpeed[part] + 8);
+        float depth = Math.Min(8, SnowDepth(part)), previous = paintedDepth[part];
+        if (Math.Abs(depth - previous) * imageScale >= .35f || (depth >= .14f) != (previous >= .14f))
+            foliageDirty = true;
     }
 
     private void ShedBranch(ScreenLayer layer, int j, float amount, bool sliding, Snowfall snow)
@@ -350,6 +360,7 @@ internal sealed partial class Decorations
     {
         if (!settings.Tree || !layer.Primary) return;
         treeDirty = true;
+        foliageDelay = 0;
         shakeTime = 1.4f;
         for (int j = 0; j < branchSnow.Length; j++)
         {
@@ -374,13 +385,14 @@ internal sealed partial class Decorations
     internal void Update(float dt, ScreenLayer layer, Snowfall snow)
     {
         if (!layer.Primary) return;
+        if (settings.Accumulate && !placing) CollapseBuriedSnowmen(layer, snow);
         if (shakeTime > 0) treeDirty = true;
         shakeTime = Math.Max(0, shakeTime - dt);
         hatTime = Math.Max(0, hatTime - dt);
+        foliageDelay = Math.Max(0, foliageDelay - dt);
         for (int j = 0; j < branchSnow.Length; j++)
         {
             if (branchSpeed[j] == 0 && branchSpring[j] == 0) continue;
-            treeDirty = true;
             float h = Math.Min(dt, .04f);
             branchSpeed[j] += (-130 * branchSpring[j] - 9 * branchSpeed[j]) * h;
             branchSpring[j] += branchSpeed[j] * h;
@@ -389,9 +401,105 @@ internal sealed partial class Decorations
         }
     }
 
+    private void CollapseBuriedSnowmen(ScreenLayer layer, Snowfall snow)
+    {
+        bool collapsed = false;
+        float scale = layer.Scale;
+        int edge = layer.WorkArea.Bottom, left = layer.WorkArea.Left;
+        for (int i = settings.BuiltSnowmen.Count - 1; i >= 0; i--)
+        {
+            PointF foot = BuiltFoot(layer, settings.BuiltSnowmen[i]);
+            float surface = edge - layer.Floor.SurfaceDepth(foot.X - left);
+            if (surface >= foot.Y - (BuiltHeight + .75f) * scale) continue;
+
+            settings.BuiltSnowmen.RemoveAt(i);
+            collapsed = true;
+            ScatterSnowman(layer, snow, foot, BaseRadius, BuiltSnowArea, 0);
+        }
+        if (collapsed)
+        {
+            selectedBuilt = -1;
+            settings.Save();
+        }
+    }
+
+    internal bool HitSnowmenWithPlow(ScreenLayer layer, float from, float to, Snowfall snow)
+    {
+        if (!settings.PlowBreaksSnowmen || from == to) return false;
+        float left = Math.Min(from, to), right = Math.Max(from, to);
+        float scale = layer.Scale;
+        int direction = Math.Sign(to - from);
+        bool hit = false;
+        if (settings.Snowman)
+        {
+            PointF foot = Anchor(layer, SceneItem.Snowman);
+            if (OverlapsPlow(foot.X, 15 * scale, left, right))
+            {
+                settings.Snowman = false;
+                hatSnow = hatTime = 0;
+                ScatterSnowman(layer, snow, foot, 15, BuiltSnowArea, direction);
+                hit = true;
+            }
+        }
+
+        for (int i = settings.BuiltSnowmen.Count - 1; i >= 0; i--)
+        {
+            PointF foot = BuiltFoot(layer, settings.BuiltSnowmen[i]);
+            if (!OverlapsPlow(foot.X, BaseRadius * scale, left, right)) continue;
+            settings.BuiltSnowmen.RemoveAt(i);
+            ScatterSnowman(layer, snow, foot, BaseRadius, BuiltSnowArea, direction);
+            hit = true;
+        }
+
+        if (settings.StackBase > 0)
+        {
+            PointF foot = BuiltFoot(layer, settings.StackPosition);
+            float radius = settings.StackBase, middle = settings.StackMiddle;
+            if (OverlapsPlow(foot.X, radius * scale, left, right))
+            {
+                // 保留手里的雪球大小，按新底座的尺寸重算进度。
+                settings.BallProgress *= (TargetRadius * TargetRadius - StarterRadius * StarterRadius)
+                    / (BaseRadius * BaseRadius - StarterRadius * StarterRadius);
+                settings.StackBase = settings.StackMiddle = 0;
+                ScatterSnowman(layer, snow, foot, radius, radius * radius + middle * middle, direction);
+                hit = true;
+            }
+        }
+
+        if (hit)
+        {
+            selectedBuilt = -1;
+            settings.Save();
+        }
+        return hit;
+    }
+
+    private static bool OverlapsPlow(float center, float radius, float left, float right)
+    {
+        return center + radius >= left && center - radius <= right;
+    }
+
+    private static void ScatterSnowman(ScreenLayer layer, Snowfall snow, PointF foot, float radius, float area, int direction)
+    {
+        const int pieces = 12;
+        float s = layer.Scale, mass = (float)Math.PI * area * s * s / pieces;
+        for (int k = 0; k < pieces; k++)
+        {
+            float offset = (2f * k / (pieces - 1) - 1) * radius;
+            float x = foot.X + offset * s;
+            float relativeX = x - layer.WorkArea.Left;
+            float depth = Math.Max(layer.Floor.Depth(relativeX), layer.Floor.SurfaceDepth(relativeX));
+            float lift = direction == 0 ? 1 : 3 + k * 2.7f;
+            snow.DropDecorationSnow(x, layer.WorkArea.Bottom - depth - lift * s,
+                (Math.Sign(offset) * (35 + snow.Random() * 45) + direction * 104) * s,
+                -(55 + snow.Random() * 45) * s, mass, s);
+        }
+    }
+
     internal void ClearSnow()
     {
         treeDirty = foliageDirty = true;
+        foliageDelay = 0;
         treeSeeded = true;
         hatSnow = 0;
         Array.Clear(branchSnow, 0, branchSnow.Length);
@@ -498,7 +606,7 @@ internal sealed partial class Decorations
                     canvas.SmoothingMode = SmoothingMode.AntiAlias;
                     canvas.ScaleTransform(s, s);
                     canvas.TranslateTransform(22, 59);
-                    PaintStack(canvas, 15, 11, true);
+                    PaintStack(canvas, BaseRadius, BodyRadius, true);
                 }
             }
             foreach (float position in settings.BuiltSnowmen)
@@ -583,7 +691,10 @@ internal sealed partial class Decorations
         if (treeImage != null) treeImage.Dispose();
         if (foliageImage != null) foliageImage.Dispose();
         if (builtImage != null) builtImage.Dispose();
+        if (scaledFir != null) scaledFir.Dispose();
+        if (scaledOrnaments != null) scaledOrnaments.Dispose();
         foliageImage = treeImage = builtImage = null;
+        scaledFir = scaledOrnaments = null;
         imageScale = s;
         treeDirty = foliageDirty = true;
     }
@@ -592,8 +703,15 @@ internal sealed partial class Decorations
     {
         EnsureScale(s);
         if (treeImage == null) treeImage = NewImage(TreeCanvasHalf * 2, TreeCanvasTop + 5, s);
-        if (!treeDirty && treeLights == settings.Lights) return;
-        if (foliageDirty) RefreshFoliage(s);
+        if (foliageDirty && (foliageImage == null || foliageDelay == 0))
+        {
+            RefreshFoliage(s);
+            foliageDelay = .12f;
+            treeDirty = true;
+        }
+        float leftBend = Bend(0), rightBend = Bend(1);
+        float bendChange = Math.Max(Math.Abs(leftBend - paintedLeftBend), Math.Abs(rightBend - paintedRightBend));
+        if (!treeDirty && treeLights == settings.Lights && bendChange * FirHalf * s < .48f) return;
         using (var canvas = Graphics.FromImage(treeImage))
         {
             canvas.Clear(Color.Transparent);
@@ -608,6 +726,8 @@ internal sealed partial class Decorations
         treeFootMask = settings.Lights ? GetTreeFootMask(s) : null;
         treeDirty = false;
         treeLights = settings.Lights;
+        paintedLeftBend = leftBend;
+        paintedRightBend = rightBend;
     }
 
     private unsafe Region GetTreeFootMask(float s)
@@ -619,6 +739,7 @@ internal sealed partial class Decorations
         {
             using (var path = new GraphicsPath(FillMode.Winding))
             {
+                var regions = new List<Rectangle>();
                 for (int y = 0; y < band.Height; y++)
                 {
                     byte* row = (byte*)bits.Scan0 + y * bits.Stride;
@@ -628,11 +749,12 @@ internal sealed partial class Decorations
                         if (x < band.Width && row[x * 4 + 3] >= 80) { if (start < 0) start = x; }
                         else if (start >= 0)
                         {
-                            path.AddRectangle(new Rectangle(start, top + y, x - start, 1));
+                            regions.Add(new Rectangle(start, top + y, x - start, 1));
                             start = -1;
                         }
                     }
                 }
+                if (regions.Count > 0) path.AddRectangles(regions.ToArray());
                 return new Region(path);
             }
         }
@@ -670,15 +792,15 @@ internal sealed partial class Decorations
     {
         using (var outline = new Pen(Color.FromArgb(175, 143, 173, 196)))
         {
-            float y = -bottom * .87f;
+            float y = -bottom * BaseOffset;
             Ball(g, outline, 0, y, bottom);
             if (middle <= 0) return;
-            y -= (bottom + middle) * .77f;
+            y -= (bottom + middle) * BodySpacing;
             Ball(g, outline, 0, y, middle);
             if (!complete) return;
             g.FillEllipse(Brushes.SaddleBrown, -1.4f, y - 1, 2.8f, 3);
-            float head = y - (middle + 8) * .78f;
-            Ball(g, outline, 0, head, 8);
+            float head = y - (middle + HeadRadius) * HeadSpacing;
+            Ball(g, outline, 0, head, HeadRadius);
             using (var scarf = new Pen(Color.FromArgb(193, 80, 57), 3.6f))
             {
                 g.DrawArc(scarf, -7, head + 2, 14, 7, 8, 160);
@@ -754,23 +876,42 @@ internal sealed partial class Decorations
     private void RefreshFoliage(float s)
     {
         if (foliageImage == null) foliageImage = NewImage(TreeCanvasHalf * 2, TreeCanvasTop + 5, s);
+        if (scaledFir == null) scaledFir = ScaleFir(Fir, s);
+        if (scaledOrnaments == null) scaledOrnaments = ScaleFir(FirOrnaments, s);
         using (var g = Graphics.FromImage(foliageImage))
         {
             g.Clear(Color.Transparent);
+            g.DrawImageUnscaled(scaledFir, 0, 0);
+            var state = g.Save();
             g.ScaleTransform(s, s);
             g.TranslateTransform(TreeCanvasHalf, TreeCanvasTop);
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var whole = new RectangleF(-FirHalf, -FirHeight, FirHalf * 2, FirHeight);
-            var source = new RectangleF(0, 0, Fir.Width, Fir.Height);
-            g.DrawImage(Fir, whole, source, GraphicsUnit.Pixel);
             bool covered = false;
             for (int j = 0; j < branchSnow.Length; j++)
-                if (SnowDepth(j) >= .14f) { PaintBranchSnow(g, j); covered = true; }
-            if (covered) g.DrawImage(FirOrnaments, whole, source, GraphicsUnit.Pixel);
+            {
+                paintedDepth[j] = Math.Min(8, SnowDepth(j));
+                if (paintedDepth[j] >= .14f) { PaintBranchSnow(g, j); covered = true; }
+            }
+            g.Restore(state);
+            if (covered) g.DrawImageUnscaled(scaledOrnaments, 0, 0);
         }
         foliageDirty = false;
+    }
+
+    private static Bitmap ScaleFir(Bitmap source, float s)
+    {
+        var image = NewImage(TreeCanvasHalf * 2, TreeCanvasTop + 5, s);
+        using (var g = Graphics.FromImage(image))
+        {
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.ScaleTransform(s, s);
+            g.TranslateTransform(TreeCanvasHalf, TreeCanvasTop);
+            var target = new RectangleF(-FirHalf, -FirHeight, FirHalf * 2, FirHeight);
+            g.DrawImage(source, target, new RectangleF(0, 0, source.Width, source.Height), GraphicsUnit.Pixel);
+        }
+        return image;
     }
 
     private void PaintFir(Graphics g)

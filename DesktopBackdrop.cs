@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using System.Runtime.CompilerServices;
 using System.Windows.Forms;
 
 internal struct DesktopAttachment
@@ -20,10 +19,7 @@ internal struct DesktopAttachment
         if (raised && icons != IntPtr.Zero)
         {
             if (Native.FindWindowEx(desktop, IntPtr.Zero, "WorkerW", null) == IntPtr.Zero)
-            {
-                UIntPtr reply;
-                Native.SendMessageTimeout(desktop, 0x052c, new IntPtr(13), new IntPtr(1), 2, 180, out reply);
-            }
+                Native.PostMessage(desktop, 0x052c, new IntPtr(13), new IntPtr(1));
             return new DesktopAttachment { Parent = desktop, IconWindow = icons };
         }
 
@@ -50,9 +46,11 @@ internal sealed class LayerPixels : IDisposable
     internal readonly Graphics Canvas;
     private readonly IntPtr dib, previous;
     private readonly Bitmap bitmap;
+    private readonly long bytes;
 
     internal LayerPixels(Rectangle bounds)
     {
+        bytes = (long)bounds.Width * bounds.Height * 4;
         try
         {
             Dc = Native.CreateCompatibleDC(IntPtr.Zero);
@@ -77,6 +75,19 @@ internal sealed class LayerPixels : IDisposable
         }
     }
 
+    internal unsafe void CopyFrom(LayerPixels source)
+    {
+        Buffer.MemoryCopy(source.Pixels.ToPointer(), Pixels.ToPointer(), bytes, bytes);
+    }
+
+    internal bool Present(IntPtr window)
+    {
+        Canvas.Flush(FlushIntention.Sync);
+        var origin = new Native.Point(0, 0);
+        var alpha = new Native.Blend { Opacity = 255, Format = 1 };
+        return Native.UpdateLayeredWindow(window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, Dc, ref origin, 0, ref alpha, 2);
+    }
+
     public void Dispose()
     {
         if (Canvas != null) Canvas.Dispose();
@@ -92,11 +103,9 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
     private const int ColorKey = 0x00ff00ff;
     private readonly DesktopAttachment desktop;
     private readonly Rectangle bounds;
-    private readonly LayerPixels surface, weather;
-    private readonly Stopwatch drawClock = Stopwatch.StartNew();
+    private readonly LayerPixels surface, scenery;
+    private long nextScenery;
     private bool visible;
-    private double nextWeatherFrame;
-    private Rectangle previousFragments;
 
     internal DesktopSnowLayer(DesktopAttachment desktop, Rectangle bounds)
     {
@@ -113,10 +122,10 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
         });
         try
         {
-            // Explorer 的分层子窗口以颜色键合成。
+            // Explorer 的壁纸窗口可能接收逐像素透明提交却不显示，桌面子窗口使用色键。
             if (!Native.SetLayeredWindowAttributes(Handle, ColorKey, 255, 3)) throw new Win32Exception();
             surface = new LayerPixels(bounds);
-            weather = new LayerPixels(bounds);
+            scenery = new LayerPixels(bounds);
         }
         catch
         {
@@ -131,123 +140,74 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
             && desktop.IconWindow == other.IconWindow;
     }
 
-    internal bool TryDraw(Snowfall snow, ScreenLayer layer, bool highFps, out bool refreshedWeatherDuringFall)
+    internal bool TryDraw(Snowfall snow, ScreenLayer layer, bool interacting)
     {
-        refreshedWeatherDuringFall = false;
         if (Handle == IntPtr.Zero || !Native.IsWindowVisible(visible ? Handle : desktop.Parent)) return false;
-        double now = drawClock.Elapsed.TotalSeconds;
-        Rectangle fragments = snow.DesktopFragmentBounds(layer);
-        bool refreshWeather = highFps || !visible || now >= nextWeatherFrame;
-        Rectangle motion = previousFragments.IsEmpty ? fragments
-            : fragments.IsEmpty ? previousFragments : Rectangle.Union(previousFragments, fragments);
-        previousFragments = fragments;
-
-        // 先把掉落位置交给桌面合成器，再绘制本帧的整屏天气。
-        if (visible && !motion.IsEmpty)
+        long now = Stopwatch.GetTimestamp();
+        if (interacting || !visible) DrawScenery(snow, layer, now);
+        surface.CopyFrom(scenery);
+        snow.DrawSnowflakes(surface.Canvas, layer, surface);
+        snow.DrawDesktopFragments(surface.Canvas, layer, surface);
+        // 从桌面底图重新绘制飘雪和雪块，只提交一次完整画面。
+        surface.Canvas.Flush(FlushIntention.Sync);
+        ApplyColorKey();
+        if (!visible)
+            visible = Native.SetWindowPos(Handle, desktop.IconWindow, 0, 0, 0, 0, 0x253) && Native.IsWindowVisible(Handle);
+        if (visible)
         {
-            DrawMotion(snow, layer, motion, !fragments.IsEmpty);
-            Present(motion);
+            Native.InvalidateRect(Handle, IntPtr.Zero, false);
+            Native.UpdateWindow(Handle);
             Native.GdiFlush();
         }
+        // 慢速变化的灯串和地面积雪在提交后准备，飘雪不用等这一轮绘制。
+        if (visible && now >= nextScenery) DrawScenery(snow, layer, now);
+        return visible;
+    }
 
-        if (refreshWeather)
+    private void DrawScenery(Snowfall snow, ScreenLayer layer, long now)
+    {
+        scenery.Canvas.Clear(Color.Transparent);
+        snow.DrawDesktopScenery(scenery.Canvas, layer);
+        scenery.Canvas.Flush(FlushIntention.Sync);
+        nextScenery = now + Stopwatch.Frequency / 30;
+    }
+
+    private unsafe void ApplyColorKey()
+    {
+        const ulong emptyPair = ((ulong)ColorKey << 32) | ColorKey;
+        const ulong solid = 0xfc000000fc000000UL, rgb = 0x00ffffff00ffffffUL;
+        int* pixels = (int*)surface.Pixels.ToPointer();
+        int size = bounds.Width * bounds.Height, i = 0;
+        for (; i + 3 < size; i += 4)
         {
-            const double interval = 1.0 / 30;
-            nextWeatherFrame = (highFps ? now : Math.Max(nextWeatherFrame, now - interval)) + interval;
-            weather.Canvas.Clear(Color.Transparent);
-            snow.DrawDesktopEffects(weather.Canvas, layer, weather);
-            ApplyColorKey(new Rectangle(0, 0, bounds.Width, bounds.Height), weather.Pixels);
-            if (!fragments.IsEmpty) DrawMotion(snow, layer, fragments, true);
-            if (!visible)
+            ulong* pair = (ulong*)(pixels + i);
+            if ((pair[0] | pair[1]) == 0)
             {
-                visible = Native.SetWindowPos(Handle, desktop.IconWindow, 0, 0, 0, 0, 0x253) && Native.IsWindowVisible(Handle);
-                if (!visible) return false;
+                pair[0] = emptyPair;
+                pair[1] = emptyPair;
+                continue;
             }
-            Present(bounds);
-        }
-        refreshedWeatherDuringFall = refreshWeather && !motion.IsEmpty;
-        return true;
-    }
-
-    private void DrawMotion(Snowfall snow, ScreenLayer layer, Rectangle motion, bool hasFragments)
-    {
-        Rectangle local = motion;
-        local.Offset(-bounds.Left, -bounds.Top);
-        RestoreWeather(local);
-        if (hasFragments)
-        {
-            snow.DrawDesktopFragments(surface.Canvas, layer);
-            surface.Canvas.Flush(FlushIntention.Sync);
-        }
-        ApplyColorKey(local, surface.Pixels);
-    }
-
-    private void Present(Rectangle area)
-    {
-        area.Offset(-bounds.Left, -bounds.Top);
-        var repaint = new Native.Rect { Left = area.Left, Top = area.Top, Right = area.Right, Bottom = area.Bottom };
-        Native.InvalidateRect(Handle, ref repaint, false);
-        Native.UpdateWindow(Handle);
-    }
-
-    private unsafe void RestoreWeather(Rectangle local)
-    {
-        int stride = bounds.Width * sizeof(int);
-        int rowBytes = local.Width * sizeof(int);
-        int offset = local.Top * stride + local.Left * sizeof(int);
-        byte* source = (byte*)weather.Pixels.ToPointer() + offset;
-        byte* target = (byte*)surface.Pixels.ToPointer() + offset;
-        if (rowBytes == stride)
-        {
-            long size = (long)rowBytes * local.Height;
-            Buffer.MemoryCopy(source, target, size, size);
-            return;
-        }
-        for (int y = 0; y < local.Height; y++)
-            Buffer.MemoryCopy(source + y * stride, target + y * stride, rowBytes, rowBytes);
-    }
-
-    private unsafe void ApplyColorKey(Rectangle local, IntPtr source)
-    {
-        const ulong transparentPair = ((ulong)ColorKey << 32) | ColorKey;
-        int stride = bounds.Width;
-        int groupedWidth = local.Width & ~3;
-        int offset = local.Top * stride + local.Left;
-        int* input = (int*)source.ToPointer() + offset;
-        int* output = (int*)surface.Pixels.ToPointer() + offset;
-        for (int y = local.Top; y < local.Bottom; y++)
-        {
-            int x = 0;
-            for (; x < groupedWidth; x += 4)
+            // 四个像素的 Alpha 都至少为 252 时，原算法的提亮量为零。
+            if ((pair[0] & pair[1] & solid) == solid)
             {
-                ulong* pair = (ulong*)(input + x);
-                if ((pair[0] | pair[1]) == 0)
-                {
-                    ulong* pixels = (ulong*)(output + x);
-                    pixels[0] = transparentPair;
-                    pixels[1] = transparentPair;
-                    continue;
-                }
-                output[x] = ToColorKey(input[x]);
-                output[x + 1] = ToColorKey(input[x + 1]);
-                output[x + 2] = ToColorKey(input[x + 2]);
-                output[x + 3] = ToColorKey(input[x + 3]);
+                pair[0] &= rgb;
+                pair[1] &= rgb;
+                continue;
             }
-            for (; x < local.Width; x++) output[x] = ToColorKey(input[x]);
-            input += stride;
-            output += stride;
+            pixels[i] = ToColorKey(pixels[i]);
+            pixels[i + 1] = ToColorKey(pixels[i + 1]);
+            pixels[i + 2] = ToColorKey(pixels[i + 2]);
+            pixels[i + 3] = ToColorKey(pixels[i + 3]);
         }
+        for (; i < size; i++) pixels[i] = ToColorKey(pixels[i]);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int ToColorKey(int color)
     {
         int alpha = (int)((uint)color >> 24);
-        // 阈值与屏幕坐标无关，雪花跨过相邻像素时保留同样的轮廓。
         if (alpha < 48) return ColorKey;
         if (alpha == 255) return color;
-        int tint = (255 - alpha) * 72 / 255;
-        return (color & 0xffffff) + tint * 0x010101;
+        return (color & 0xffffff) + ((255 - alpha) * 72 / 255) * 0x010101;
     }
 
     internal void Hide()
@@ -277,6 +237,7 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
             return;
         }
         if (message.Msg == 0x84) { message.Result = new IntPtr(-1); return; }
+        if (message.Msg == 0x21) { message.Result = new IntPtr(3); return; }
         if (message.Msg == 0x14) { message.Result = new IntPtr(1); return; }
         base.WndProc(ref message);
     }
@@ -285,6 +246,6 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
     {
         DestroyHandle();
         if (surface != null) surface.Dispose();
-        if (weather != null) weather.Dispose();
+        if (scenery != null) scenery.Dispose();
     }
 }

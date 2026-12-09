@@ -14,12 +14,13 @@ internal sealed class DesktopPlay : IDisposable
     private readonly Action<bool> endAction;
     private Func<Point, bool> hitTree, hitIdleBall, beginDirectRoll;
     private Action shakeTree;
-    private readonly MouseProc mouseProc;
+    private readonly DesktopMouse mouse = new DesktopMouse();
     private static readonly uint OwnProcess = (uint)Process.GetCurrentProcess().Id;
-    private IntPtr hook, foreground;
+    private IntPtr foreground;
+    private int generation;
     private long armedAt;
-    private bool allowTrayRestore, dragging, directRoll, commit, cancel, drain;
-    private Point latest, delivered;
+    private bool allowTrayRestore, dragging, directRoll;
+    private Point delivered;
     private Task<bool> hoverQuery;
     private Point hoverPoint;
     private IntPtr hoverSurface;
@@ -40,7 +41,6 @@ internal sealed class DesktopPlay : IDisposable
         this.dragTo = dragTo;
         this.endAction = endAction;
         this.canBegin = canBegin;
-        mouseProc = OnMouse;
     }
 
     internal void SetDirectActions(Func<Point, bool> hitTree, Action shakeTree,
@@ -54,8 +54,9 @@ internal sealed class DesktopPlay : IDisposable
 
     internal bool Arm()
     {
-        if (Active || drain || !InstallHook()) return false;
+        if (Active) return false;
         ResetDirect();
+        generation++;
         foreground = Native.GetForegroundWindow();
         allowTrayRestore = foreground == IntPtr.Zero || IsTrayOrOwnWindow(foreground);
         armedAt = Stopwatch.GetTimestamp();
@@ -65,104 +66,64 @@ internal sealed class DesktopPlay : IDisposable
         return true;
     }
 
-    private bool InstallHook()
+    private void HandleButton(DesktopMouse.Button button, bool allowDirect)
     {
-        if (hook == IntPtr.Zero) hook = SetWindowsHookEx(14, mouseProc, GetModuleHandle(null), 0);
-        return hook != IntPtr.Zero;
-    }
-
-    private IntPtr OnMouse(int code, IntPtr message, IntPtr data)
-    {
-        try
+        var target = button.Target;
+        if (target == null)
         {
-            if (code >= 0 && HandleMouse(message.ToInt32(), data)) return new IntPtr(1);
+            if (Active && (button.Message != 0x201 || !IsDesktopSurface(WindowFromPoint(button.Point))))
+                Finish(false);
+            return;
         }
-        catch (Exception) { if (Active) cancel = true; else ResetDirect(); }
-        return CallNextHookEx(hook, code, message, data);
-    }
-
-    private bool HandleMouse(int id, IntPtr data)
-    {
-        if (drain && (id == 0x201 || id == 0x202))
+        if (target.Generation != generation) return;
+        Point point = button.Point;
+        if (target.Action == DesktopMouse.Action.Tree)
         {
-            drain = false;
-            Unhook();
-            return id == 0x202;
-        }
-        if (Active && dragging && id == 0x202)
-        {
-            latest = new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4));
-            commit = true;
-            return true;
-        }
-        if (drain || cancel || commit) return false;
-        if (!Active) return HandleDirectMouse(id, data);
-
-        if (id == 0x201)
-        {
-            Point point = new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4));
-            IntPtr surface = WindowFromPoint(point);
-            if (!IsDesktopSurface(surface)) cancel = true;
-            else if (!dragging && !ModifiersDown() && (canBegin == null || canBegin(point))
-                && ConfirmBackground(surface, point) && beginDrag(point))
+            if (Active || !allowDirect) return;
+            if (button.Message == 0x201)
             {
-                dragging = true;
-                latest = delivered = point;
-                return true;
+                if (!hitTree(point)) return;
+                treeDown = point;
+                treeDownAt = Stopwatch.GetTimestamp();
+                treeDownBackground = QueryBackground(target.Surface, point);
             }
-        }
-        else if (dragging && id == 0x200)
-        {
-            latest = new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4));
-        }
-        else if (id == 0x204 || id == 0x207 || id == 0x20b) cancel = true;
-        return false;
-    }
-
-    private bool HandleDirectMouse(int id, IntPtr data)
-    {
-        if (id != 0x201 && treeDownBackground == null) return false;
-        Point point = new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4));
-        if (id == 0x201)
-        {
-            ResetDirect();
-            if (OtherButtonsDown() || ModifiersDown()) return false;
-            bool ball = hitIdleBall != null && hitIdleBall(point);
-            if (!ball && (hitTree == null || !hitTree(point))) return false;
-            IntPtr surface = WindowFromPoint(point);
-            if (!IsDesktopSurface(surface)) return false;
-            if (ball)
-            {
-                if (!ConfirmBackground(surface, point) || !beginDirectRoll(point)) return false;
-                Active = dragging = directRoll = true;
-                allowTrayRestore = false;
-                foreground = Native.GetForegroundWindow();
-                latest = delivered = point;
-                GetAsyncKeyState(0x1b);
-                return true;
-            }
-            treeDown = point;
-            treeDownAt = Stopwatch.GetTimestamp();
-            treeDownBackground = QueryBackground(surface, point);
-        }
-        else if (treeUpBackground == null)
-        {
-            if (LeftClickMoved(point) ||
-                Stopwatch.GetTimestamp() - treeDownAt > Stopwatch.Frequency / 2 ||
-                (id != 0x200 && id != 0x202))
-                ResetDirect();
-            else if (id == 0x202)
+            else if (button.Message == 0x202 && treeDownBackground != null && !LeftClickMoved(point))
             {
                 IntPtr surface = WindowFromPoint(point);
-                if (!ModifiersDown() && hitTree(point) && IsDesktopSurface(surface))
+                if (ModifiersDown() || !hitTree(point) || !IsDesktopSurface(surface)) ResetDirect();
+                else
                 {
                     treeUpAt = Stopwatch.GetTimestamp();
                     treeUpBackground = QueryBackground(surface, point);
                 }
-                else ResetDirect();
             }
+            else ResetDirect();
+            return;
         }
-        return false;
+
+        if (button.Message == 0x201)
+        {
+            if (target.Action == DesktopMouse.Action.Place)
+            {
+                if (!Active || dragging || !beginDrag(point)) return;
+            }
+            else
+            {
+                if (Active || !allowDirect || !beginDirectRoll(point)) return;
+                Active = directRoll = true;
+                allowTrayRestore = false;
+                foreground = target.Foreground;
+                GetAsyncKeyState(0x1b);
+            }
+            dragging = true;
+            delivered = point;
+            mouse.Listen(null, true);
+        }
+        else if (dragging)
+        {
+            if (button.Message == 0x202 && point != delivered) dragTo(point);
+            Finish(button.Message == 0x202);
+        }
     }
 
     private bool LeftClickMoved(Point point)
@@ -173,22 +134,26 @@ internal sealed class DesktopPlay : IDisposable
 
     internal void Update(bool allowDirect = true)
     {
+        DesktopMouse.Button button;
+        while (mouse.Read(out button)) HandleButton(button, allowDirect);
         if (!Active)
         {
-            if (drain) return;
             if (allowDirect && hitTree != null) UpdateDirect();
-            else if (hook != IntPtr.Zero) Cancel();
+            else Cancel();
             return;
         }
-        if (cancel || (directRoll && !allowDirect) ||
+        if ((directRoll && !allowDirect) ||
             (GetAsyncKeyState(0x1b) & 0x8001) != 0 || SwitchedToApplication())
         {
             Cancel();
             return;
         }
-        if (dragging && latest != delivered) { delivered = latest; dragTo(delivered); }
-        if (commit) Finish(true);
-        else if (!dragging) PreviewHover();
+        if (dragging)
+        {
+            Point point = mouse.Position;
+            if (point != delivered) { delivered = point; dragTo(point); }
+        }
+        else PreviewHover();
     }
 
     internal void Cancel()
@@ -196,9 +161,10 @@ internal sealed class DesktopPlay : IDisposable
         if (Active) Finish(false);
         else
         {
+            generation++;
             ResetDirect();
             hoverQuery = null;
-            if (!drain) Unhook();
+            mouse.Listen(null, false);
         }
     }
 
@@ -208,11 +174,15 @@ internal sealed class DesktopPlay : IDisposable
         DirectTreeHovered = DirectBallHovered = false;
     }
 
-    private static bool OtherButtonsDown()
+    internal static bool OtherButtonsDown()
     {
         return GetAsyncKeyState(0x02) < 0 || GetAsyncKeyState(0x04) < 0 ||
             GetAsyncKeyState(0x05) < 0 || GetAsyncKeyState(0x06) < 0;
     }
+
+    internal static bool EscapeDown { get { return GetAsyncKeyState(0x1b) < 0; } }
+
+    internal static bool KeyDown(System.Windows.Forms.Keys key) { return GetAsyncKeyState((int)key) < 0; }
 
     private void UpdateDirect()
     {
@@ -244,19 +214,24 @@ internal sealed class DesktopPlay : IDisposable
             if (ball || tree) surface = WindowFromPoint(point);
         }
         if (surface == IntPtr.Zero || !IsDesktopSurface(surface) || GetAsyncKeyState(1) < 0 ||
-            OtherButtonsDown() || ModifiersDown() || !InstallHook())
+            OtherButtonsDown() || ModifiersDown())
         {
             DirectTreeHovered = DirectBallHovered = false;
             hoverQuery = null;
-            Unhook();
+            mouse.Listen(null, false);
             return;
         }
-        if (hoverQuery != null && !hoverQuery.IsCompleted) return;
-        bool samePoint = point == hoverPoint && surface == hoverSurface;
-        bool confirmed = samePoint && IsConfirmed(hoverQuery);
+        if (hoverQuery != null && !hoverQuery.IsCompleted)
+        {
+            mouse.Listen(tree ? new DesktopMouse.Target(DesktopMouse.Action.Tree, point, surface, generation) : null, false);
+            return;
+        }
+        bool confirmed = point == hoverPoint && surface == hoverSurface && IsConfirmed(hoverQuery);
         QueryBackground(surface, point);
         DirectBallHovered = ball && confirmed;
         DirectTreeHovered = tree && confirmed;
+        var action = ball ? DesktopMouse.Action.Roll : DesktopMouse.Action.Tree;
+        mouse.Listen(tree || confirmed ? new DesktopMouse.Target(action, point, surface, generation) : null, false);
     }
 
     private static bool IsConfirmed(Task<bool> query)
@@ -266,12 +241,11 @@ internal sealed class DesktopPlay : IDisposable
 
     private void Finish(bool completed)
     {
-        // 被钩子接管的按下不会设置系统异步按键状态，配对必须按实际鼠标消息判断。
-        drain = dragging && !commit;
-        Active = dragging = directRoll = commit = cancel = false;
+        generation++;
+        Active = dragging = directRoll = false;
         ResetDirect();
         hoverQuery = null;
-        if (!drain) Unhook();
+        mouse.Listen(null, false);
         endAction(completed);
     }
 
@@ -297,7 +271,7 @@ internal sealed class DesktopPlay : IDisposable
             || name == "TopLevelWindowForOverflowXamlIsland";
     }
 
-    private static bool ModifiersDown()
+    internal static bool ModifiersDown()
     {
         return GetAsyncKeyState(0x10) < 0 || GetAsyncKeyState(0x11) < 0 || GetAsyncKeyState(0x12) < 0
             || GetAsyncKeyState(0x5b) < 0 || GetAsyncKeyState(0x5c) < 0;
@@ -309,7 +283,7 @@ internal sealed class DesktopPlay : IDisposable
         return Native.GetClassName(window, name, name.Capacity) == 0 ? "" : name.ToString();
     }
 
-    private static bool IsDesktopSurface(IntPtr window)
+    internal static bool IsDesktopSurface(IntPtr window)
     {
         if (window == IntPtr.Zero) return false;
         IntPtr root = GetAncestor(window, 2);
@@ -326,11 +300,16 @@ internal sealed class DesktopPlay : IDisposable
 
     private void PreviewHover()
     {
+        DesktopMouse.Target target = null;
         Point point;
-        if (!GetCursorPos(out point) || (canBegin != null && !canBegin(point))) return;
-        if (hoverQuery != null && !hoverQuery.IsCompleted) return;
-        IntPtr surface = WindowFromPoint(point);
-        if (IsDesktopSurface(surface)) QueryBackground(surface, point);
+        if (GetCursorPos(out point) && (canBegin == null || canBegin(point)) &&
+            (hoverQuery == null || hoverQuery.IsCompleted))
+        {
+            IntPtr surface = WindowFromPoint(point);
+            if (IsDesktopSurface(surface) && IsConfirmed(QueryBackground(surface, point)))
+                target = new DesktopMouse.Target(DesktopMouse.Action.Place, point, surface, generation);
+        }
+        mouse.Listen(target, true);
     }
 
     private Task<bool> QueryBackground(IntPtr surface, Point point)
@@ -343,13 +322,6 @@ internal sealed class DesktopPlay : IDisposable
         hoverSurface = surface;
         hoverQuery = Task.Run(() => IsFreeDesktopPoint(surface, point));
         return hoverQuery;
-    }
-
-    private bool ConfirmBackground(IntPtr surface, Point point)
-    {
-        // 点击时优先复用刚刚对同一桌面位置的预查；超时则让原始点击照常传给系统。
-        var query = QueryBackground(surface, point);
-        return query.Wait(32) && query.Result;
     }
 
     private static bool IsFreeDesktopPoint(IntPtr surface, Point point)
@@ -390,26 +362,12 @@ internal sealed class DesktopPlay : IDisposable
         }
     }
 
-    private void Unhook()
-    {
-        if (hook == IntPtr.Zero) return;
-        NativeUnhook(hook);
-        hook = IntPtr.Zero;
-    }
-
     public void Dispose()
     {
         Cancel();
-        Unhook();
-        drain = false;
+        mouse.Dispose();
     }
 
-    private delegate IntPtr MouseProc(int code, IntPtr message, IntPtr data);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr SetWindowsHookEx(int id, MouseProc proc, IntPtr module, uint thread);
-    [DllImport("user32.dll", EntryPoint = "UnhookWindowsHookEx")] private static extern bool NativeUnhook(IntPtr hook);
-    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);

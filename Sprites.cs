@@ -7,9 +7,12 @@ using System.Runtime.InteropServices;
 /// <summary>预渲染的小位图，桌面层可直接混合像素。</summary>
 internal sealed class Sprite : IDisposable
 {
+    private const int SubpixelSteps = 4;
+    private const uint ChannelMask = 0x00ff00ff;
     internal readonly Bitmap Image;
     internal readonly int Half, Size;
     private readonly int[] pixels;
+    private int[][] shiftedPixels;
 
     internal Sprite(Bitmap image, int[] pixels = null)
     {
@@ -28,18 +31,22 @@ internal sealed class Sprite : IDisposable
 
     internal void Draw(Graphics g, float x, float y)
     {
-        g.DrawImage(Image, new Rectangle((int)Math.Round(x) - Half, (int)Math.Round(y) - Half, Size, Size));
+        g.DrawImage(Image, x - Half, y - Half, Size, Size);
     }
 
-    internal unsafe void DrawPixels(IntPtr target, Rectangle bounds, float x, float y)
+    internal unsafe void DrawPixels(IntPtr target, Rectangle bounds, float x, float y, Rectangle? clip = null)
     {
-        int left = (int)Math.Round(x) - Half - bounds.Left;
-        int top = (int)Math.Round(y) - Half - bounds.Top;
-        int fromX = Math.Max(0, -left), toX = Math.Min(Size, bounds.Width - left);
-        int fromY = Math.Max(0, -top), toY = Math.Min(Size, bounds.Height - top);
+        // 以四分之一像素移动贴图，低速雪花在高刷新率下也能连续移动。
+        int subX = (int)Math.Round(x * SubpixelSteps), subY = (int)Math.Round(y * SubpixelSteps);
+        int shiftX = subX & (SubpixelSteps - 1), shiftY = subY & (SubpixelSteps - 1);
+        int left = (subX >> 2) - Half - bounds.Left;
+        int top = (subY >> 2) - Half - bounds.Top;
+        Rectangle visible = clip.HasValue ? Rectangle.Intersect(bounds, clip.Value) : bounds;
+        int fromX = Math.Max(0, visible.Left - bounds.Left - left), toX = Math.Min(Size, visible.Right - bounds.Left - left);
+        int fromY = Math.Max(0, visible.Top - bounds.Top - top), toY = Math.Min(Size, visible.Bottom - bounds.Top - top);
         if (fromX >= toX || fromY >= toY) return;
 
-        fixed (int* source = pixels)
+        fixed (int* source = Subpixel(shiftX, shiftY))
         {
             uint* input = (uint*)source + fromY * Size + fromX;
             uint* output = (uint*)target.ToPointer() + (top + fromY) * bounds.Width + left + fromX;
@@ -53,10 +60,9 @@ internal sealed class Sprite : IDisposable
                     if (background != 0)
                     {
                         // 两个通道一组，按预乘透明度做源覆盖混合。
-                        const uint mask = 0x00ff00ff;
                         uint rest = 256 - (color >> 24);
-                        uint rb = ((background & mask) * rest >> 8) & mask;
-                        uint ag = ((background >> 8 & mask) * rest >> 8) & mask;
+                        uint rb = ((background & ChannelMask) * rest >> 8) & ChannelMask;
+                        uint ag = ((background >> 8 & ChannelMask) * rest >> 8) & ChannelMask;
                         color += rb + (ag << 8);
                     }
                     output[column] = color;
@@ -65,6 +71,34 @@ internal sealed class Sprite : IDisposable
                 output += bounds.Width;
             }
         }
+    }
+
+    private int[] Subpixel(int x, int y)
+    {
+        int phase = y * SubpixelSteps + x;
+        if (phase == 0) return pixels;
+        if (shiftedPixels == null) shiftedPixels = new int[SubpixelSteps * SubpixelSteps][];
+        var shifted = shiftedPixels[phase];
+        if (shifted != null) return shifted;
+        shifted = new int[pixels.Length];
+        for (int row = 0; row < Size; row++)
+            for (int col = 0; col < Size; col++)
+            {
+                int i = row * Size + col;
+                uint current = Mix((uint)pixels[i], col == 0 ? 0 : (uint)pixels[i - 1], (uint)x);
+                uint above = row == 0 ? 0 : Mix((uint)pixels[i - Size],
+                    col == 0 ? 0 : (uint)pixels[i - Size - 1], (uint)x);
+                shifted[i] = (int)Mix(current, above, (uint)y);
+            }
+        return shiftedPixels[phase] = shifted;
+    }
+
+    private static uint Mix(uint a, uint b, uint weight)
+    {
+        uint inverse = SubpixelSteps - weight;
+        uint rb = (((a & ChannelMask) * inverse + (b & ChannelMask) * weight) >> 2) & ChannelMask;
+        uint ag = (((a >> 8 & ChannelMask) * inverse + (b >> 8 & ChannelMask) * weight) >> 2) & ChannelMask;
+        return rb | (ag << 8);
     }
 
     public void Dispose() { Image.Dispose(); }

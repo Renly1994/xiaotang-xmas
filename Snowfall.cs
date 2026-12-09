@@ -83,6 +83,8 @@ internal sealed class Snowfall
     private readonly Settings settings;
     internal readonly Decorations Scene;
     internal readonly Wind Wind = new Wind();
+    internal readonly Snowplow Plow = new Snowplow();
+    internal bool CanPlow { get { return settings.Accumulate; } }
 
     private static readonly Color Crest = Color.FromArgb(253, 254, 255, 255);
     private static readonly Color Shade = Color.FromArgb(252, 206, 223, 242);
@@ -207,7 +209,7 @@ internal sealed class Snowfall
         flakes.Add(fragment);
     }
 
-    private void Puff(float x, float y, float scale, int count)
+    internal void Puff(float x, float y, float scale, int count, int drift = 0)
     {
         for (int i = 0; i < count && flakes.Count < MaxFlakes + 600; i++)
         {
@@ -216,7 +218,9 @@ internal sealed class Snowfall
             flakes.Add(new Flake
             {
                 X = x, Y = y - scale, Kind = Kind.Puff, Scale = scale, Z = 1, Bucket = 2 + random.Next(4),
-                Vx = (float)Math.Cos(a) * speed, Vy = (float)Math.Sin(a) * speed, Life = .35f + Random() * .45f
+                Vx = (float)Math.Cos(a) * speed + drift * 75 * scale,
+                Vy = (float)Math.Sin(a) * speed, Life = .35f + Random() * .45f,
+                FromDecoration = drift != 0
             });
         }
     }
@@ -389,18 +393,22 @@ internal sealed class Snowfall
 
     // ---------------- 绘制 ----------------
 
-    internal void DrawDesktopEffects(Graphics g, ScreenLayer layer, LayerPixels target = null)
+    internal void DrawDesktopScenery(Graphics g, ScreenLayer layer)
     {
         Scene.SyncGroundShelter(layer);
-        SpriteSet set = Sprites(layer.Scale);
         g.InterpolationMode = InterpolationMode.NearestNeighbor;
         g.CompositingQuality = CompositingQuality.HighSpeed;
-        Rectangle view = layer.Bounds;
         if (layer.Primary) Scene.DrawScene(g, layer, Wind);
         if (settings.Accumulate) layer.Floor.Draw(g, layer.WorkArea.Left, layer.WorkArea.Bottom, Crest, Shade);
         if (settings.Lights) Scene.DrawLights(g, layer, Wind.Time);
         if (layer.Primary) Scene.DrawSnowball(g, layer);
-        if (target != null) g.Flush(FlushIntention.Sync);
+    }
+
+    internal void DrawSnowflakes(Graphics g, ScreenLayer layer, LayerPixels target = null)
+    {
+        SpriteSet set = Sprites(layer.Scale);
+        Rectangle view = layer.Bounds;
+        if (target == null) g.InterpolationMode = InterpolationMode.Bilinear;
         foreach (var f in flakes)
         {
             if (f.Kind == Kind.Chunk || f.Kind == Kind.Puff || !Visible(f, view, layer.WorkArea.Bottom)) continue;
@@ -410,33 +418,34 @@ internal sealed class Snowfall
         }
     }
 
-    internal Rectangle DesktopFragmentBounds(ScreenLayer layer)
-    {
-        Rectangle area = Rectangle.Intersect(layer.Bounds, layer.WorkArea);
-        Rectangle dirty = Rectangle.Empty;
-        foreach (var flake in flakes)
-        {
-            if (!flake.DesktopChunk || !Visible(flake, area, area.Bottom)) continue;
-            float pad = flake.FragmentExtent;
-            var bounds = Rectangle.FromLTRB((int)Math.Floor(flake.X - pad), (int)Math.Floor(flake.Y - pad),
-                (int)Math.Ceiling(flake.X + pad), (int)Math.Ceiling(flake.Y + pad));
-            if (!bounds.IntersectsWith(area)) continue;
-            bounds.Intersect(area);
-            dirty = dirty.IsEmpty ? bounds : Rectangle.Union(dirty, bounds);
-        }
-        return dirty;
-    }
-
-    internal void DrawDesktopFragments(Graphics g, ScreenLayer layer)
+    internal void DrawDesktopFragments(Graphics g, ScreenLayer layer, LayerPixels target = null)
     {
         Rectangle area = Rectangle.Intersect(layer.Bounds, layer.WorkArea);
         GraphicsState state = g.Save();
         g.SetClip(area, CombineMode.Intersect);
+        bool pendingGraphics = Plow.Layer == layer;
+        if (pendingGraphics) Plow.Draw(g);
+        g.InterpolationMode = InterpolationMode.Bilinear;
+        SpriteSet set = Sprites(layer.Scale);
         foreach (var flake in flakes)
         {
             if (!flake.DesktopChunk || !Visible(flake, area, area.Bottom)) continue;
-            if (flake.RoofFragment != null) DrawRoofFragment(g, flake);
-            else FlakeSprite(Sprites(layer.Scale), flake).Draw(g, flake.X, flake.Y);
+            if (flake.RoofFragment != null)
+            {
+                DrawRoofFragment(g, flake);
+                pendingGraphics = true;
+            }
+            else
+            {
+                Sprite sprite = FlakeSprite(set, flake);
+                if (target == null) sprite.Draw(g, flake.X, flake.Y);
+                else
+                {
+                    if (pendingGraphics) g.Flush(FlushIntention.Sync);
+                    pendingGraphics = false;
+                    sprite.DrawPixels(target.Pixels, layer.Bounds, flake.X, flake.Y, area);
+                }
+            }
         }
         g.Restore(state);
     }
@@ -456,7 +465,7 @@ internal sealed class Snowfall
     }
 
     internal void Draw(Graphics g, ScreenLayer layer, List<WindowRoof> roofs, List<Rectangle> occluders,
-        List<Rectangle> menus = null, List<WindowRoof> collapsing = null, bool includeDesktop = true)
+        List<Rectangle> menus = null, List<WindowRoof> collapsing = null, bool includeDesktop = true, LayerPixels target = null)
     {
         SpriteSet set = Sprites(layer.Scale);
         g.InterpolationMode = InterpolationMode.NearestNeighbor;
@@ -472,7 +481,8 @@ internal sealed class Snowfall
             GraphicsState background = g.Save();
             foreach (var bounds in occluders)
                 if (bounds.IntersectsWith(view)) g.ExcludeClip(bounds);
-            DrawDesktopEffects(g, layer);
+            DrawDesktopScenery(g, layer);
+            DrawSnowflakes(g, layer);
             DrawDesktopFragments(g, layer);
             g.Restore(background);
         }
@@ -497,11 +507,21 @@ internal sealed class Snowfall
         }
 
         // 第三层：从窗口上甩下来的雪块和溅起的雪粉（在窗口前面）
+        g.InterpolationMode = InterpolationMode.Bilinear;
+        bool blendPixels = target != null && (menus == null || menus.Count == 0);
+        bool flushed = false;
         foreach (var f in flakes)
         {
             if (f.DesktopChunk || (f.Kind != Kind.Chunk && f.Kind != Kind.Puff)) continue;
             if (!Visible(f, view, view.Bottom)) continue;
-            FlakeSprite(set, f).Draw(g, f.X, f.Y);
+            Sprite sprite = FlakeSprite(set, f);
+            if (!blendPixels) sprite.Draw(g, f.X, f.Y);
+            else
+            {
+                if (!flushed) g.Flush(FlushIntention.Sync);
+                flushed = true;
+                sprite.DrawPixels(target.Pixels, view, f.X, f.Y);
+            }
         }
         g.Restore(scene);
     }

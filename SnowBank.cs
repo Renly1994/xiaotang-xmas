@@ -19,6 +19,7 @@ internal sealed class SnowBank
     private readonly float phase, initialFill;
     private float maxDepth;
     private float[] depths, limits, openLimits;
+    private PointF[] ridge;
     private float shelterCenter, shelterRadius = -1;
     internal float Step { get; private set; }
     internal float Width { get; private set; }
@@ -45,6 +46,7 @@ internal sealed class SnowBank
         float gap = (hasEnds ? 4f : 6f) * scale;
         depths = new float[Math.Max(5, Math.Min(640, (int)Math.Ceiling(Width / gap) + 1))];
         limits = new float[depths.Length];
+        ridge = new PointF[(depths.Length - 1) * 3 + 1];
         Step = Width / (depths.Length - 1);
         for (int i = 0; i < depths.Length; i++)
         {
@@ -139,6 +141,16 @@ internal sealed class SnowBank
 
     internal float DepthAt(int i) { return depths[i]; }
 
+    internal float SurfaceDepth(float x)
+    {
+        float index = Clamp(x / Step, 0, depths.Length - 1);
+        int i = (int)index;
+        float depth = Smooth(i);
+        if (i + 1 == depths.Length) return depth;
+        float t = index - i;
+        return depth + (Smooth(i + 1) - depth) * t * t * (3 - 2 * t);
+    }
+
     private static float Interpolate(float[] values, float index)
     {
         int i = (int)index;
@@ -197,6 +209,24 @@ internal sealed class SnowBank
         float height = Math.Min(depths[i], amount);
         depths[i] -= height;
         return height * Step;
+    }
+
+    internal float Shear(float from, float to, bool shallow = false, float retainDepth = 0)
+    {
+        float left = Clamp(Math.Min(from, to), 0, Width), right = Clamp(Math.Max(from, to), 0, Width);
+        if (left == right) return 0;
+        int first = (int)Math.Round(left / Step), last = Math.Min(depths.Length - 1, (int)Math.Round(right / Step));
+        float removed = 0;
+        for (int i = first; i <= last; i++)
+        {
+            float start = Math.Max(0, (i - .5f) * Step), end = Math.Min(Width, (i + .5f) * Step);
+            float overlap = Math.Min(right, end) - Math.Max(left, start);
+            if (overlap <= 0) continue;
+            float cut = shallow ? Math.Min(3.5f * Scale, depths[i] * .24f) : limits[i] * 1.15f;
+            float swept = cut * overlap / (end - start);
+            removed += Release(i, Math.Min(swept, Math.Max(0, depths[i] - retainDepth)));
+        }
+        return removed;
     }
 
     /// <summary>雪球沿地面滚动时，按扫过各列的长度卷起积雪，返回实际取走的面积。</summary>
@@ -298,14 +328,19 @@ internal sealed class SnowBank
         using (var path = new GraphicsPath())
         {
             float x = left, y = edge - Smooth(0) * depthScale;
-            path.AddLine(left, edge, x, y);
+            ridge[0] = new PointF(x, y);
             for (int i = 1; i < depths.Length; i++)
             {
                 float nextY = edge - Smooth(i) * depthScale;
-                path.AddBezier(x, y, x + Step * .4f, y, x + Step * .6f, nextY, x + Step, nextY);
+                int segment = (i - 1) * 3;
+                ridge[segment + 1] = new PointF(x + Step * .4f, y);
+                ridge[segment + 2] = new PointF(x + Step * .6f, nextY);
                 x += Step;
                 y = nextY;
+                ridge[segment + 3] = new PointF(x, y);
             }
+            path.AddLine(left, edge, ridge[0].X, ridge[0].Y);
+            path.AddBeziers(ridge);
             path.AddLine(x, y, x, edge);
             path.CloseFigure();
             using (var fill = new LinearGradientBrush(new PointF(left, edge - peak - 1), new PointF(left, edge + 2), top, bottom))

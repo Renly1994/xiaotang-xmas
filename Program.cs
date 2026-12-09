@@ -46,6 +46,8 @@ internal sealed class SnowApplication : ApplicationContext
     private readonly DesktopWindows windows = new DesktopWindows();
     private readonly Snowfall snow;
     private readonly DesktopPlay play;
+    private SnowplowControls plowControls;
+    private bool plowMouseDown, plowEscapeDown;
     private ScreenLayer playLayer, directLayer;
     private SceneItem playTarget, pickedItem, hoveredItem;
     private double hoverStarted;
@@ -73,7 +75,6 @@ internal sealed class SnowApplication : ApplicationContext
         tray = new NotifyIcon { Icon = snowflake, Text = "圣诞桌面 · 点树摇雪，拖雪球堆雪人", ContextMenuStrip = BuildMenu(), Visible = true };
         tray.MouseDoubleClick += (sender, args) => { if (args.Button == MouseButtons.Left) Toggle(); };
         pause.Click += (sender, args) => Toggle();
-        timer.Interval = settings.HighFps ? 16 : 30;
         timer.Tick += Tick;
         lastTick = Elapsed(Stopwatch.GetTimestamp());
         timer.Start();
@@ -107,7 +108,8 @@ internal sealed class SnowApplication : ApplicationContext
 
         var decorations = new ToolStripMenuItem("桌面装饰", menuIcons[MenuSymbol.Ornament]);
         decorations.DropDownItems.Add(Check("圣诞灯串", () => settings.Lights, v => settings.Lights = v));
-        decorations.DropDownItems.Add(Check("戴帽雪人", () => settings.Snowman, v => settings.Snowman = v));
+        var hatSnowman = Check("戴帽雪人", () => settings.Snowman, v => settings.Snowman = v);
+        decorations.DropDownItems.Add(hatSnowman);
         decorations.DropDownItems.Add(Check("圣诞树", () => settings.Tree, v => settings.Tree = v));
         menu.Items.Add(decorations);
         var treePosition = new ToolStripMenuItem("圣诞树位置", menuIcons[MenuSymbol.Location]);
@@ -128,6 +130,7 @@ internal sealed class SnowApplication : ApplicationContext
             if (layer != null) snow.Scene.ShakeTree(layer, snow);
         });
         var roll = interactions.DropDownItems.Add("滚一个雪球…", null, (sender, args) => StartPlay(SceneItem.Snowball));
+        var plow = interactions.DropDownItems.Add("开铲雪车", null, (sender, args) => menu.BeginInvoke(new Action(StartSnowplow)));
         var move = interactions.DropDownItems.Add("挪动装饰…", null, (sender, args) => StartPlay(SceneItem.None));
         var clearBuilt = interactions.DropDownItems.Add("收起手堆的雪人", null, (sender, args) =>
         {
@@ -143,10 +146,16 @@ internal sealed class SnowApplication : ApplicationContext
             bool hasPrimary = timer.Enabled && layers.Exists(item => item.Primary);
             shake.Enabled = hasPrimary && settings.Tree;
             treePosition.Enabled = hasPrimary && settings.Tree;
+            hatSnowman.Checked = settings.Snowman;
             ((ToolStripMenuItem)corner).Checked = settings.TreePosition == 1;
             move.Enabled = hasPrimary && (settings.Snowman || settings.Tree || settings.BuiltSnowmen.Count > 0);
             roll.Enabled = hasPrimary && settings.Accumulate;
+            plow.Enabled = hasPrimary;
             clearBuilt.Visible = settings.BallProgress > 0 || settings.StackBase > 0 || settings.BuiltSnowmen.Count > 0;
+        };
+        menu.Closed += (sender, args) =>
+        {
+            if (args.CloseReason == ToolStripDropDownCloseReason.Keyboard) plowEscapeDown = true;
         };
         menu.Items.Add(new ToolStripSeparator());
         var preferences = new ToolStripMenuItem("设置", menuIcons[MenuSymbol.Settings]);
@@ -155,13 +164,10 @@ internal sealed class SnowApplication : ApplicationContext
             settings.SnowDepthLevel = v;
             foreach (var layer in layers) layer.Floor.SetGroundMaxDepth(settings.GroundSnowDepth);
         }));
+        preferences.DropDownItems.Add(Check("铲雪车可撞散雪人", () => settings.PlowBreaksSnowmen, v => settings.PlowBreaksSnowmen = v));
         preferences.DropDownItems.Add(Check("全屏时自动隐藏", () => settings.HideFullscreen, v => settings.HideFullscreen = v));
-        var highFps = Check("高帧率", () => settings.HighFps, v =>
-        {
-            settings.HighFps = v;
-            timer.Interval = v ? 16 : 30;
-        });
-        highFps.ToolTipText = "提高动画帧率，同时增加耗电。";
+        var highFps = Check("高帧率", () => settings.HighFps, v => settings.HighFps = v);
+        highFps.ToolTipText = "分别匹配各屏幕的刷新率。关闭后降低日常飘雪的刷新频率。";
         preferences.DropDownItems.Add(highFps);
         var autostart = new ToolStripMenuItem("开机启动") { Checked = Settings.AutoStart };
         autostart.Click += (sender, args) => { Settings.AutoStart = !autostart.Checked; autostart.Checked = Settings.AutoStart; };
@@ -273,6 +279,73 @@ internal sealed class SnowApplication : ApplicationContext
         if (play.Arm()) return;
         EndPlay(false);
         tray.ShowBalloonTip(3000, "圣诞桌面", "这次未能进入互动，请重新选择托盘动作。", ToolTipIcon.Info);
+    }
+
+    private void StartSnowplow()
+    {
+        var layer = layers.Find(item => item.Primary);
+        if (layer == null || !timer.Enabled || closing) return;
+        if (plowControls != null)
+        {
+            plowControls.Activate();
+            return;
+        }
+        play.Cancel();
+        snow.Plow.Start(layer);
+        var controls = new SnowplowControls(layer);
+        plowControls = controls;
+        plowMouseDown = plowEscapeDown = false;
+        controls.FormClosed += delegate
+        {
+            plowControls = null;
+            snow.Plow.Stop();
+        };
+        controls.Show();
+        if (!controls.IsDisposed) controls.Activate();
+    }
+
+    private void UpdateSnowplow(float dt, bool obscured)
+    {
+        var controls = plowControls;
+        if (controls == null) return;
+        bool menuOpen = tray.ContextMenuStrip.Visible;
+        bool input = !obscured && !windows.Switching && !menuOpen;
+        bool mouseDown = (Control.MouseButtons & MouseButtons.Left) != 0;
+        bool escapeDown = DesktopPlay.EscapeDown;
+        bool releasedCar = plowMouseDown && !mouseDown && snow.Plow.Hit(Cursor.Position);
+        bool pressedEscape = !plowEscapeDown && escapeDown;
+        plowMouseDown = input && mouseDown;
+        plowEscapeDown = escapeDown;
+
+        if (obscured)
+        {
+            if (controls.Visible) controls.Hide();
+            return;
+        }
+        if (!controls.Visible && input) controls.Show();
+        IntPtr foreground = input ? Native.GetForegroundWindow() : IntPtr.Zero;
+        bool focused = foreground != IntPtr.Zero && foreground == controls.Handle;
+        bool onDesktop = !focused && DesktopPlay.IsDesktopSurface(foreground);
+        if (onDesktop)
+        {
+            if (pressedEscape) { StopSnowplow(); return; }
+            if (releasedCar) controls.Activate();
+        }
+        bool canDrive = focused || onDesktop;
+        controls.ShowDrivingKeys(canDrive);
+        int direction = 0;
+        if (canDrive && !DesktopPlay.ModifiersDown())
+        {
+            bool left = DesktopPlay.KeyDown(Keys.Left) || DesktopPlay.KeyDown(Keys.A);
+            bool right = DesktopPlay.KeyDown(Keys.Right) || DesktopPlay.KeyDown(Keys.D);
+            direction = (right ? 1 : 0) - (left ? 1 : 0);
+        }
+        snow.Plow.Update(dt, direction, snow);
+    }
+
+    private void StopSnowplow()
+    {
+        if (plowControls != null) plowControls.Close();
     }
 
     private SceneItem ItemAt(Point point)
@@ -388,6 +461,7 @@ internal sealed class SnowApplication : ApplicationContext
         if (timer.Enabled)
         {
             play.Cancel();
+            if (plowControls != null) plowControls.Hide();
             timer.Stop();
             foreach (var layer in layers) layer.Hide();
         }
@@ -408,8 +482,13 @@ internal sealed class SnowApplication : ApplicationContext
             ScreenLayer layer = layers[i];
             uint dpi = Native.GetDpiForWindow(layer.Handle);
             if ((dpi == 0 || Math.Abs(dpi / 96f - layer.Scale) < .01f)
-                && screens.Any(screen => layer.Matches(screen) && screen.Primary == layer.Primary)) continue;
+                && screens.Any(screen => layer.Matches(screen) && screen.Primary == layer.Primary))
+            {
+                layer.RefreshDisplayRate();
+                continue;
+            }
             if (layer == playLayer) play.Cancel();
+            if (layer == snow.Plow.Layer) StopSnowplow();
             layer.Dispose();
             layers.RemoveAt(i);
         }
@@ -438,16 +517,16 @@ internal sealed class SnowApplication : ApplicationContext
     private void Tick(object sender, EventArgs args)
     {
         double now = Elapsed(Stopwatch.GetTimestamp());
-        double frame = timer.FrameTime != 0 ? Elapsed(timer.FrameTime) : now;
-        float dt = (float)Math.Max(.005, Math.Min(.07, frame - lastTick));
-        lastTick = frame;
+        float dt = (float)Math.Min(.07, now - lastTick);
+        lastTick = now;
         if (nextScreenCheck == 0) RefreshDisplays(now);
 
         windows.Update(now, dt, layers, snow);
         ScreenLayer primary = layers.Find(layer => layer.Primary);
         bool primaryHidden = primary != null && settings.HideFullscreen
             && primary.HideForFullscreen(windows.IsFullscreen(primary), windows.Switching, now);
-        directLayer = windows.Switching || tray.ContextMenuStrip.Visible || primaryHidden ? null : primary;
+        UpdateSnowplow(dt, primaryHidden);
+        directLayer = windows.Switching || tray.ContextMenuStrip.Visible || primaryHidden || plowControls != null ? null : primary;
         play.Update(directLayer != null);
         SceneItem hover = play.DirectBallHovered ? SceneItem.Snowball : play.DirectTreeHovered ? SceneItem.Tree : SceneItem.None;
         if (hover != hoveredItem) { hoveredItem = hover; hoverStarted = now; }
@@ -455,19 +534,29 @@ internal sealed class SnowApplication : ApplicationContext
         snow.Update(dt, layers, windows.Roofs);
         bool fastWindowLayer = windows.Moving || windows.Switching
             || windows.CollapsingRoofs.Count > 0 || snow.HasWindowParticles();
-        int interval = settings.HighFps || play.Active || fastWindowLayer || snow.HasFallingSnow() ? 16 : 30;
-        if (timer.Interval != interval) timer.Interval = interval;
+        bool nativeRate = settings.HighFps || fastWindowLayer || snow.HasFallingSnow();
+        long nextFrame = long.MaxValue;
         foreach (var layer in layers)
         {
-            if (layer == primary ? primaryHidden :
-                settings.HideFullscreen && layer.HideForFullscreen(windows.IsFullscreen(layer), windows.Switching, now))
+            bool hidden = layer == primary ? primaryHidden :
+                settings.HideFullscreen && layer.HideForFullscreen(windows.IsFullscreen(layer), windows.Switching, now);
+            long clock = Stopwatch.GetTimestamp();
+            bool fast = !hidden && (nativeRate || layer == playLayer || layer == snow.Plow.Layer);
+            if (hidden)
             {
                 if (layer == playLayer) play.Cancel();
                 layer.Hide();
             }
-            else layer.Draw(snow, windows, settings.HighFps || layer == playLayer, fastWindowLayer, now);
+            if (layer.FrameDeadline(clock, fast) <= clock)
+            {
+                if (!hidden) layer.Draw(snow, windows, fastWindowLayer, now, layer == playLayer);
+                layer.CompleteFrame(Stopwatch.GetTimestamp());
+            }
+            nextFrame = Math.Min(nextFrame, layer.FrameDeadline(clock, fast));
         }
         if (now >= nextScreenCheck) RefreshDisplays(now);
+        if (nextFrame == long.MaxValue) nextFrame = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 30;
+        timer.Schedule(nextFrame);
     }
 
     protected override void Dispose(bool disposing)
@@ -478,6 +567,8 @@ internal sealed class SnowApplication : ApplicationContext
             updateTimer.Dispose();
             timer.Dispose();
             play.Dispose();
+            StopSnowplow();
+            snow.Plow.Dispose();
             tray.Visible = false;
             tray.ContextMenuStrip.Dispose();
             tray.Dispose();
