@@ -44,6 +44,19 @@ internal struct DesktopAttachment
         }, IntPtr.Zero);
         return new DesktopAttachment { Parent = wallpaper };
     }
+
+    internal bool TryGetPosition(Rectangle bounds, out Native.Point position)
+    {
+        position = new Native.Point(bounds.Left, bounds.Top);
+        Native.Rect client;
+        int cloaked;
+        // 子窗口只能显示在桌面宿主的客户区内，可见样式无法发现裁剪。
+        return Parent != IntPtr.Zero && Native.IsWindowVisible(Parent)
+            && (Native.GetDwmFlag(Parent, 14, out cloaked, 4) != 0 || cloaked == 0)
+            && Native.ScreenToClient(Parent, ref position) && Native.GetClientRect(Parent, out client)
+            && position.X >= client.Left && position.Y >= client.Top
+            && position.X + bounds.Width <= client.Right && position.Y + bounds.Height <= client.Bottom;
+    }
 }
 
 internal sealed class LayerPixels : IDisposable
@@ -52,11 +65,9 @@ internal sealed class LayerPixels : IDisposable
     internal readonly Graphics Canvas;
     private readonly IntPtr dib, previous;
     private readonly Bitmap bitmap;
-    private readonly long bytes;
 
     internal LayerPixels(Rectangle bounds)
     {
-        bytes = (long)bounds.Width * bounds.Height * 4;
         try
         {
             Dc = Native.CreateCompatibleDC(IntPtr.Zero);
@@ -79,11 +90,6 @@ internal sealed class LayerPixels : IDisposable
             Dispose();
             throw;
         }
-    }
-
-    internal unsafe void CopyFrom(LayerPixels source)
-    {
-        Buffer.MemoryCopy(source.Pixels.ToPointer(), Pixels.ToPointer(), bytes, bytes);
     }
 
     internal bool Present(IntPtr window, Rectangle bounds)
@@ -109,19 +115,18 @@ internal sealed class LayerPixels : IDisposable
 
 internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
 {
-    private const int ColorKey = 0x00ff00ff;
     private readonly DesktopAttachment desktop;
-    private readonly Rectangle bounds;
+    private readonly Rectangle bounds, sceneryBounds;
     private readonly LayerPixels surface, scenery;
+    private readonly DesktopDamage damage;
     private long nextScenery;
-    private bool visible;
+    private bool visible, painted;
 
-    internal DesktopSnowLayer(DesktopAttachment desktop, Rectangle bounds)
+    internal DesktopSnowLayer(DesktopAttachment desktop, ScreenLayer layer, Native.Point position)
     {
         this.desktop = desktop;
-        this.bounds = bounds;
-        var position = new Native.Point(bounds.Left, bounds.Top);
-        if (!Native.ScreenToClient(desktop.Parent, ref position)) throw new Win32Exception();
+        bounds = layer.Bounds;
+        sceneryBounds = Decorations.SceneryBounds(layer);
 
         CreateHandle(new CreateParams
         {
@@ -132,9 +137,10 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
         try
         {
             // Explorer 的壁纸窗口可能接收逐像素透明提交却不显示，桌面子窗口使用色键。
-            if (!Native.SetLayeredWindowAttributes(Handle, ColorKey, 255, 3)) throw new Win32Exception();
+            if (!Native.SetLayeredWindowAttributes(Handle, DesktopDamage.ColorKey, 255, 3)) throw new Win32Exception();
             surface = new LayerPixels(bounds);
-            scenery = new LayerPixels(bounds);
+            scenery = new LayerPixels(sceneryBounds);
+            damage = new DesktopDamage(bounds, sceneryBounds);
         }
         catch
         {
@@ -145,8 +151,11 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
 
     internal bool Matches(DesktopAttachment other)
     {
-        if (Handle == IntPtr.Zero || !Native.IsWindow(Handle) || desktop.Parent != other.Parent
+        if (Handle == IntPtr.Zero || desktop.Parent != other.Parent
             || desktop.IconWindow != other.IconWindow || desktop.WallpaperWindow != other.WallpaperWindow) return false;
+        Native.Rect area;
+        if (!Native.GetWindowRect(Handle, out area) || area.Left != bounds.Left || area.Top != bounds.Top
+            || area.Right != bounds.Right || area.Bottom != bounds.Bottom) return false;
         return !visible || other.WallpaperWindow == IntPtr.Zero
             || Native.FindWindowEx(other.Parent, Handle, "WorkerW", null) == other.WallpaperWindow;
     }
@@ -156,23 +165,22 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
         if (Handle == IntPtr.Zero || !Native.IsWindowVisible(visible ? Handle : desktop.Parent)) return false;
         long now = Stopwatch.GetTimestamp();
         if (interacting || !visible) DrawScenery(snow, layer, now);
-        surface.CopyFrom(scenery);
+        snow.MarkDesktopDamage(layer, damage);
+        damage.Restore(surface, scenery);
         snow.DrawSnowflakes(surface.Canvas, layer, surface);
         snow.DrawDesktopFragments(surface.Canvas, layer, surface);
-        // 从桌面底图重新绘制飘雪和雪块，只提交一次完整画面。
         surface.Canvas.Flush(FlushIntention.Sync);
-        ApplyColorKey();
-        if (!visible)
-            visible = Native.SetWindowPos(Handle, desktop.IconWindow, 0, 0, 0, 0, 0x253) && Native.IsWindowVisible(Handle);
-        if (visible)
+        damage.ApplyColorKey(surface);
+        bool showing = !visible;
+        if (showing)
         {
-            Native.InvalidateRect(Handle, IntPtr.Zero, false);
-            Native.UpdateWindow(Handle);
-            Native.GdiFlush();
+            visible = Native.SetWindowPos(Handle, desktop.IconWindow, 0, 0, 0, 0, 0x253) && Native.IsWindowVisible(Handle);
+            if (!visible || !Matches(desktop)) return false;
         }
+        if ((showing || damage.HasChanges) && !Present(showing)) return false;
         // 慢速变化的灯串和地面积雪在提交后准备，飘雪不用等这一轮绘制。
-        if (visible && now >= nextScenery) DrawScenery(snow, layer, now);
-        return visible;
+        if (now >= nextScenery) DrawScenery(snow, layer, now);
+        return true;
     }
 
     private void DrawScenery(Snowfall snow, ScreenLayer layer, long now)
@@ -180,45 +188,17 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
         scenery.Canvas.Clear(Color.Transparent);
         snow.DrawDesktopScenery(scenery.Canvas, layer);
         scenery.Canvas.Flush(FlushIntention.Sync);
+        damage.Mark(sceneryBounds, false);
         nextScenery = now + Stopwatch.Frequency / 30;
     }
 
-    private unsafe void ApplyColorKey()
+    private bool Present(bool showing)
     {
-        const ulong emptyPair = ((ulong)ColorKey << 32) | ColorKey;
-        const ulong solid = 0xfc000000fc000000UL, rgb = 0x00ffffff00ffffffUL;
-        int* pixels = (int*)surface.Pixels.ToPointer();
-        int size = bounds.Width * bounds.Height, i = 0;
-        for (; i + 3 < size; i += 4)
-        {
-            ulong* pair = (ulong*)(pixels + i);
-            if ((pair[0] | pair[1]) == 0)
-            {
-                pair[0] = emptyPair;
-                pair[1] = emptyPair;
-                continue;
-            }
-            // 四个像素的 Alpha 都至少为 252 时，原算法的提亮量为零。
-            if ((pair[0] & pair[1] & solid) == solid)
-            {
-                pair[0] &= rgb;
-                pair[1] &= rgb;
-                continue;
-            }
-            pixels[i] = ToColorKey(pixels[i]);
-            pixels[i + 1] = ToColorKey(pixels[i + 1]);
-            pixels[i + 2] = ToColorKey(pixels[i + 2]);
-            pixels[i + 3] = ToColorKey(pixels[i + 3]);
-        }
-        for (; i < size; i++) pixels[i] = ToColorKey(pixels[i]);
-    }
-
-    private static int ToColorKey(int color)
-    {
-        int alpha = (int)((uint)color >> 24);
-        if (alpha < 48) return ColorKey;
-        if (alpha == 255) return color;
-        return (color & 0xffffff) + ((255 - alpha) * 72 / 255) * 0x010101;
+        IntPtr region = showing ? IntPtr.Zero : damage.CreatePaintRegion();
+        painted = false;
+        bool invalidated = Native.InvalidateRgn(Handle, region, false);
+        if (region != IntPtr.Zero) Native.DeleteObject(region);
+        return invalidated && Native.UpdateWindow(Handle) && painted && Native.GdiFlush();
     }
 
     internal void Hide()
@@ -232,18 +212,16 @@ internal sealed class DesktopSnowLayer : NativeWindow, IDisposable
     {
         if (message.Msg == 0xf && surface != null)
         {
-            Native.Rect area;
-            if (Native.GetUpdateRect(Handle, out area, false))
+            Native.PaintStruct paint;
+            IntPtr target = Native.BeginPaint(Handle, out paint);
+            if (target != IntPtr.Zero)
             {
-                IntPtr target = Native.GetDC(Handle);
-                if (target != IntPtr.Zero)
-                {
-                    Native.BitBlt(target, area.Left, area.Top, area.Right - area.Left, area.Bottom - area.Top,
+                var area = paint.Area;
+                painted = area.Right > area.Left && area.Bottom > area.Top
+                    && Native.BitBlt(target, area.Left, area.Top, area.Right - area.Left, area.Bottom - area.Top,
                         surface.Dc, area.Left, area.Top, 0x00cc0020);
-                    Native.ReleaseDC(Handle, target);
-                }
+                Native.EndPaint(Handle, ref paint);
             }
-            Native.ValidateRect(Handle, IntPtr.Zero);
             message.Result = IntPtr.Zero;
             return;
         }

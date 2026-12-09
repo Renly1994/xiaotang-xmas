@@ -404,6 +404,32 @@ internal sealed class Snowfall
         if (layer.Primary) Scene.DrawSnowball(g, layer);
     }
 
+    internal void MarkDesktopDamage(ScreenLayer layer, DesktopDamage damage)
+    {
+        Rectangle view = layer.Bounds, ground = Rectangle.Intersect(view, layer.WorkArea);
+        SpriteSet set = Sprites(layer.Scale);
+        if (Plow.Layer == layer) damage.Mark(Plow.PaintBounds());
+        foreach (var flake in flakes)
+        {
+            bool onDesktop = flake.DesktopChunk;
+            if (!onDesktop && (flake.Kind == Kind.Chunk || flake.Kind == Kind.Puff)) continue;
+            Rectangle area = onDesktop ? ground : view;
+            if (!Visible(flake, area, layer.WorkArea.Bottom)) continue;
+            if (flake.RoofFragment != null)
+            {
+                int radius = (int)Math.Ceiling(flake.FragmentExtent) + 2;
+                damage.Mark(Rectangle.Intersect(area, new Rectangle((int)flake.X - radius, (int)flake.Y - radius,
+                    radius * 2, radius * 2)));
+            }
+            else
+            {
+                Sprite sprite = FlakeSprite(set, flake);
+                damage.Mark(Rectangle.Intersect(area, new Rectangle((int)flake.X - sprite.Half - 1,
+                    (int)flake.Y - sprite.Half - 1, sprite.Size + 2, sprite.Size + 2)));
+            }
+        }
+    }
+
     internal void DrawSnowflakes(Graphics g, ScreenLayer layer, LayerPixels target = null)
     {
         SpriteSet set = Sprites(layer.Scale);
@@ -450,17 +476,11 @@ internal sealed class Snowfall
         g.Restore(state);
     }
 
-    internal bool HasFallingSnow()
+    internal bool HasWindowParticles(Rectangle? view = null)
     {
         foreach (var flake in flakes)
-            if (flake.Kind == Kind.Chunk || flake.Kind == Kind.Puff) return true;
-        return false;
-    }
-
-    internal bool HasWindowParticles()
-    {
-        foreach (var flake in flakes)
-            if (!flake.DesktopChunk && (flake.Kind == Kind.Chunk || flake.Kind == Kind.Puff)) return true;
+            if (!flake.DesktopChunk && (flake.Kind == Kind.Chunk || flake.Kind == Kind.Puff)
+                && (!view.HasValue || Visible(flake, view.Value, view.Value.Bottom))) return true;
         return false;
     }
 
@@ -495,10 +515,7 @@ internal sealed class Snowfall
         // 第二层：窗口顶上的积雪（只排除盖在它上面的其它窗口）
         foreach (var roof in roofs)
         {
-            if (!roof.Exposed || roof.Opacity == 0 || !roof.IsWindowOnScreen()
-                || roof.Bounds.Right <= view.Left || roof.Bounds.Left >= view.Right
-                || roof.Edge < view.Top || roof.Edge > layer.WorkArea.Bottom + 16 * roof.Snow.Scale)
-                continue;
+            if (!roof.MayDrawOn(layer) || !roof.IsWindowOnScreen()) continue;
             GraphicsState state = g.Save();
             roof.ApplyClip(g);
             roof.Snow.Draw(g, roof.Left, roof.Edge, Color.FromArgb((int)(Crest.A * roof.Opacity), Crest),

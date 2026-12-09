@@ -304,7 +304,7 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
     private IntPtr menuAbove;
     private double fullscreenUntil;
     private double lastWindowDraw;
-    private int refreshRate;
+    private int refreshRate, highRateDivisor = 1;
     private FrameCadence cadence;
 
     internal ScreenLayer(Screen screen, float groundSnowDepth)
@@ -348,24 +348,35 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         else if (refreshRate == 0) refreshRate = 60;
     }
 
-    internal long FrameDeadline(long now, bool nativeRate)
+    internal long FrameDeadline(long now, bool highRate, double averageWork)
     {
-        double divisor = nativeRate ? 1 : Math.Ceiling(refreshRate / 30d);
-        return cadence.Deadline(now, refreshRate / divisor);
+        int lowRateDivisor = (int)Math.Ceiling(refreshRate / 30d);
+        if (!highRate) return cadence.Deadline(now, refreshRate / (double)lowRateDivisor);
+
+        // 帧耗时接近刷新周期时留出余量，负载明显回落再升帧。
+        double load = averageWork * refreshRate / Stopwatch.Frequency;
+        highRateDivisor = Math.Min(highRateDivisor, lowRateDivisor);
+        if (load > .92 * highRateDivisor)
+            highRateDivisor = Math.Min(lowRateDivisor, (int)Math.Ceiling(load / .9));
+        else if (highRateDivisor > 1 && load < .68 * (highRateDivisor - 1))
+            highRateDivisor = Math.Max(1, (int)Math.Ceiling(load / .68));
+        return cadence.Deadline(now, refreshRate / (double)highRateDivisor);
     }
 
     internal void CompleteFrame(long now) { cadence.Advance(now); }
 
     internal void UpdateDesktop(DesktopAttachment desktop)
     {
+        Native.Point position;
+        bool canAttach = desktop.TryGetPosition(Bounds, out position);
         if (desktopSnow != null)
         {
-            if (desktopSnow.Matches(desktop)) return;
+            if (canAttach && desktopSnow.Matches(desktop)) return;
             desktopSnow.Dispose();
             desktopSnow = null;
         }
-        if (desktop.Parent == IntPtr.Zero) return;
-        try { desktopSnow = new DesktopSnowLayer(desktop, Bounds); }
+        if (!canAttach) return;
+        try { desktopSnow = new DesktopSnowLayer(desktop, this, position); }
         catch (Win32Exception) { }
     }
 
@@ -378,7 +389,8 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         }
         // 桌面层挂载失败时，在覆盖层绘制飘雪，并沿窗口边界裁剪。
         bool includeDesktop = desktopSnow == null;
-        if (!includeDesktop && windows.Roofs.Count == 0 && windows.CollapsingRoofs.Count == 0 && !snow.HasWindowParticles())
+        if (!includeDesktop && windows.CollapsingRoofs.Count == 0 && !snow.HasWindowParticles(Bounds)
+            && !HasVisibleRoof(windows.Roofs))
         {
             HideWindowLayer();
             return;
@@ -400,6 +412,13 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
             visible = true;
             PlaceBelowMenu(menu);
         }
+    }
+
+    private bool HasVisibleRoof(List<WindowRoof> roofs)
+    {
+        foreach (var roof in roofs)
+            if (roof.MayDrawOn(this) && roof.Snow.HasVisibleSnow(roof.Compression)) return true;
+        return false;
     }
 
     private void PlaceBelowMenu(IntPtr menu)
@@ -477,6 +496,15 @@ internal static class Native
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct Blend { internal byte Operation, Flags, Opacity, Format; }
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct PaintStruct
+    {
+        internal IntPtr Dc;
+        internal int Erase;
+        internal Rect Area;
+        internal int Restore, Update;
+        private fixed byte reserved[32];
+    }
     // DEVMODEW 的显示设置只读取结构大小和当前刷新率。
     [StructLayout(LayoutKind.Explicit, Size = 220)]
     internal struct DisplayMode
@@ -501,13 +529,13 @@ internal static class Native
     [DllImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", CharSet = CharSet.Unicode)]
     internal static extern bool EnumDisplaySettings(string device, int mode, ref DisplayMode settings);
     [DllImport("user32.dll", SetLastError = true)] internal static extern bool ScreenToClient(IntPtr window, ref Point position);
+    [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll", SetLastError = true)] internal static extern bool SetLayeredWindowAttributes(IntPtr window, uint key, byte alpha, uint flags);
-    [DllImport("user32.dll")] internal static extern bool InvalidateRect(IntPtr window, IntPtr rectangle, bool erase);
-    [DllImport("user32.dll")] internal static extern bool GetUpdateRect(IntPtr window, out Rect rectangle, bool erase);
-    [DllImport("user32.dll")] internal static extern bool ValidateRect(IntPtr window, IntPtr rectangle);
+    [DllImport("user32.dll")] internal static extern bool InvalidateRgn(IntPtr window, IntPtr region, bool erase);
+    [DllImport("user32.dll")] internal static extern IntPtr BeginPaint(IntPtr window, out PaintStruct paint);
+    [DllImport("user32.dll")] internal static extern bool EndPaint(IntPtr window, ref PaintStruct paint);
     [DllImport("user32.dll")] internal static extern bool UpdateWindow(IntPtr window);
-    [DllImport("user32.dll")] internal static extern IntPtr GetDC(IntPtr window);
-    [DllImport("user32.dll")] internal static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll")] internal static extern IntPtr ExtCreateRegion(IntPtr transform, uint bytes, IntPtr region);
     [DllImport("gdi32.dll")] internal static extern bool BitBlt(IntPtr dest, int dx, int dy, int width, int height,
         IntPtr source, int sx, int sy, uint operation);
     [DllImport("gdi32.dll")] internal static extern bool GdiFlush();
