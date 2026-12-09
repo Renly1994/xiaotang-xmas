@@ -393,7 +393,7 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
         if (visible) PlaceBelowMenu(menu);
         surface.Canvas.Clear(Color.Transparent);
         snow.Draw(surface.Canvas, this, windows.Roofs, windows.Occluders, windows.MenuMasks, windows.CollapsingRoofs, includeDesktop, surface);
-        if (!surface.Present(Handle)) return;
+        if (!surface.Present(Handle, Bounds)) return;
         if (!visible || !Native.IsWindowVisible(Handle))
         {
             Native.ShowWindow(Handle, 4);
@@ -537,6 +537,6 @@ internal static class Native
     [DllImport("gdi32.dll")] internal static extern bool DeleteObject(IntPtr handle);
     [DllImport("gdi32.dll")] internal static extern bool DeleteDC(IntPtr dc);
     [DllImport("user32.dll", SetLastError = true)]
-    internal static extern bool UpdateLayeredWindow(IntPtr window, IntPtr destination, IntPtr at, IntPtr size,
+    internal static extern bool UpdateLayeredWindow(IntPtr window, IntPtr destination, ref Point at, ref Point size,
         IntPtr source, ref Point origin, uint key, ref Blend blend, uint flags);
 }

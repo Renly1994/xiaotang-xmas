@@ -80,12 +80,15 @@ internal sealed class LayerPixels : IDisposable
         Buffer.MemoryCopy(source.Pixels.ToPointer(), Pixels.ToPointer(), bytes, bytes);
     }
 
-    internal bool Present(IntPtr window)
+    internal bool Present(IntPtr window, Rectangle bounds)
     {
         Canvas.Flush(FlushIntention.Sync);
+        // 显式提交覆盖层的位置和大小，避免系统接受绘制却不显示窗沿积雪。
+        var at = new Native.Point(bounds.X, bounds.Y);
+        var size = new Native.Point(bounds.Width, bounds.Height);
         var origin = new Native.Point(0, 0);
         var alpha = new Native.Blend { Opacity = 255, Format = 1 };
-        return Native.UpdateLayeredWindow(window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, Dc, ref origin, 0, ref alpha, 2);
+        return Native.UpdateLayeredWindow(window, IntPtr.Zero, ref at, ref size, Dc, ref origin, 0, ref alpha, 2);
     }
 
     public void Dispose()
